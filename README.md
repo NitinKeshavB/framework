@@ -19,16 +19,19 @@ flowchart LR
     proj["project.yaml"] --> pgen["projects:generate"]
     pgen --> maps["PROJECT_MAP · jobs"]
   end
-  build --> refresh["refresh_pipeline"]
+  build --> unpack["unpack_zips (zip tables)"]
+  unpack --> refresh["refresh_pipeline"]
+  build --> refresh
   refresh --> bronze["bronze + quarantine"]
+  refresh --> recon["reconcile_zips → recon_* on ledger_detail"]
   refresh --> hook["event hook → load_ledger / ledger_detail"]
   bronze --> maps
   ddl --> registry["asset_registry"]
-  hook --> views["v_loads · v_load_failures"]
+  hook --> views["v_ledger · v_load_failures"]
   runs --> jobViews["v_job_status · v_job_runs"]
 ```
 
-Config → generate (`.build/` + `lff.manifest`) → deploy (DDL / `registry_sync`) → run (`refresh_pipeline` + event-hook ledgers) → hourly `framework_runs` / daily archive (both schedules are paused until requested). Editable diagrams: [Lucidchart](https://lucid.app/lucidchart/4713f75e-9ce7-407b-a31c-5444a17b9ec9/edit).
+Config → generate (`.build/` + `lff.manifest`) → deploy (DDL / `registry_sync`) → run (`unpack_zips` for zipped deliveries, `refresh_pipeline` + event-hook ledgers, `reconcile_zips`) → hourly `framework_runs` / daily archive (both schedules are paused until requested). Editable diagrams: [Lucidchart](https://lucid.app/lucidchart/4713f75e-9ce7-407b-a31c-5444a17b9ec9/edit).
 
 
 | Folder | Role | Owner |
@@ -38,6 +41,7 @@ Config → generate (`.build/` + `lff.manifest`) → deploy (DDL / `registry_syn
 | `framework_ingestion` | Source to bronze. Specs, and the pipelines and jobs generated from them. | Domain, per source system |
 | `framework_curation` | One bundle per project for silver, gold, and data products, with ownership checks and maps | One project each |
 | `framework_examples/ingestion` | Specs for each MVP ingestion kind: SFTP files in a raw volume, SharePoint, and a database. There is no cloud files example, because validation rejects its methods | None |
+| `framework_examples/zip_formats` | Zipped deliveries: one spec per file format and recon style (control file, manifest, inline first or last line, none). Not deployed; tested | None |
 | `framework_examples/consumer` | The original single-bundle example. Reference only. | None |
 | `framework_tests` | Package tests. They do not start Spark. | Platform team |
 | `framework_docs` | Contract, end-to-end path, architecture, maintainers, roadmap | Platform team |
@@ -103,7 +107,7 @@ The generated pipeline file is one line (`build_pipelines([...])`), because the 
 Editable Lucidchart (source of truth): [framework_meta ERD + taxonomy](https://lucid.app/lucidchart/4713f75e-9ce7-407b-a31c-5444a17b9ec9/edit).  
 Pages: [1 · ERD](https://lucid.app/lucidchart/4713f75e-9ce7-407b-a31c-5444a17b9ec9/edit?page=page1#) · [2 · table/view lookup](https://lucid.app/lucidchart/4713f75e-9ce7-407b-a31c-5444a17b9ec9/edit?page=ejCNub9Z7cfa#). Offline catalog: [framework_meta_data_dictionary.html](framework_docs/framework_meta_data_dictionary.html).
 
-**How ops use this:** `v_loads` / `v_load_failures` = did last night’s tables load? `v_ledger_detail` = which file blocked? `v_flow_checkpoint` = how far has this job safely read its source? Raw facts stay in `load_ledger` / `ledger_detail` / `flow_checkpoint` / `job_runs`. After ~90 days, older load and job history moves to `*_archive` (kept for audit). Event logs live in `framework_events`.
+**How ops use this:** `v_ledger` / `v_load_failures` = did last night’s tables load? `v_ledger_detail` = which file blocked? `v_flow_checkpoint` = how far has this job safely read its source? Raw facts stay in `load_ledger` / `ledger_detail` / `flow_checkpoint` / `job_runs`. After ~90 days, older load and job history moves to `*_archive` (kept for audit). Event logs live in `framework_events`.
 
 ```mermaid
 erDiagram
@@ -155,6 +159,11 @@ erDiagram
     bigint rows_read
     bigint rows_inserted
     string error_message
+    string recon_where
+    bigint recon_count
+    decimal recon_sum
+    bigint recon_actual_count
+    decimal recon_actual_sum
   }
   flow_checkpoint {
     string reader_table
@@ -187,9 +196,9 @@ Use these after a delivery run, before trusting bronze. Written by the pipeline 
 
 | View | Use for |
 | --- | --- |
-| `v_loads` | Latest outcome per table load — counts, status, error (dashboards / “what failed?”) |
+| `v_ledger` | Latest outcome per table load — counts, status, error (dashboards / “what failed?”) |
 | `v_flow_checkpoint` | How far each incremental job has safely read its source — next run starts here |
-| `v_ledger_detail` | Which file or input failed in that load — drill from a failed row in `v_loads` |
+| `v_ledger_detail` | Which file or input failed in that load — drill from a failed row in `v_ledger` |
 | `v_load_failures` | Failed loads joined to job/task reasons — repair work queue |
 
 ```mermaid
@@ -248,7 +257,7 @@ Written only by `registry_sync` at deploy. Look up what is supposed to exist and
 ```sql
 -- load health for a delivery (recon, not job green)
 SELECT dataflow, target_table, load_kind, target_status, rows_read, rows_inserted, failure_reason
-FROM aal_dev_fdh.framework_meta.v_loads
+FROM aal_dev_fdh.framework_meta.v_ledger
 WHERE job_name = 'abs_daily'
 ORDER BY started_at DESC;
 

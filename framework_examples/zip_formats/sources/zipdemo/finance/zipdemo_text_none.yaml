@@ -1,0 +1,29 @@
+# text files in a zip; recon: no recon record: the rows loaded are the recon.
+pipeline_id: zipdemo_text_none
+domain: finance
+data_domain: zip_examples
+team: finance_squad
+technical_owner: zipdemo.owner@jll.com
+layer: bronze
+job_name: zipdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: text_none/
+  format: text
+  schema_evolution: rescue
+  zip:
+    glob: "TEXT_NONE_*.zip"
+    members: "text_*.txt"
+    control:
+      where: none
+
+raw_to_bronze:
+  bronze: {schema: zipdemo_bronze, table: text_none}
+  columns:
+    - {name: value, type: string}
+
+quarantine: {schema: zipdemo_quarantine}

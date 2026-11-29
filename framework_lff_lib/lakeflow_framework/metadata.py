@@ -20,7 +20,7 @@ from lakeflow_framework.config import (
     SRC_ROW_HASH,
     PipelineConfig,
 )
-from lakeflow_framework.load import RESCUE_FORMATS
+from lakeflow_framework.load import keeps_rescued
 from lakeflow_framework.quality import compile_rules
 
 
@@ -384,7 +384,7 @@ def audit_columns(
     ]
     if config.delete_when:
         found.append(column(IS_DELETED, "boolean"))
-    if from_files and config.file_format in RESCUE_FORMATS:
+    if from_files and keeps_rescued(config):
         found.append(column(RESCUED_DATA, "string"))
     return found
 

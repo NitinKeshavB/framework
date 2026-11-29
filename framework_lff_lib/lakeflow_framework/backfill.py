@@ -58,19 +58,19 @@ from lakeflow_framework.failed_files import (
     restore_failed,
     unparked_path,
 )
-from lakeflow_framework.load import RESCUE_FORMATS, get_strategy
+from lakeflow_framework.load import get_strategy, keeps_rescued
 from lakeflow_framework.pipeline import (
     FILE_FAILED,
     FILE_STATUS,
     PIPELINE_SCHEMA,
     blocked_check_name,
-    file_columns,
     files_name,
     files_sql,
     has_blocking,
     has_file_counts,
     is_file_load,
     quarantine_frame,
+    read_columns,
     stage_frame,
 )
 from lakeflow_framework.pipeline_metrics import (
@@ -415,6 +415,8 @@ def check_files_belong(config: PipelineConfig, selection: Selection) -> None:
     """
 
     for path in selection.paths:
+        if config.zip is not None and path.lower().endswith(".zip"):
+            continue  # a zip sits in the zip folder, _failed, or _unpacked, never in the table's
         if not plain_path(path).startswith(config.path):
             raise BackfillError(
                 f"{path} is not in this table's folder {config.path}: "
@@ -436,6 +438,8 @@ def _failed_files(spark: Any, config: PipelineConfig) -> list[dict[str, Any]]:
     rows = spark.sql(
         f"SELECT src_file_path AS path FROM {meta}.ledger_detail "
         f"WHERE dataflow = {sql_string(config.pipeline_id)} "
+        # a zip's own row is not a file to reload: mode failed takes the zip (zip_ingest)
+        "AND coalesce(error_message, '') NOT LIKE 'archive:%' "
         "QUALIFY row_number() OVER (PARTITION BY src_file_path ORDER BY recorded_at DESC) = 1 "
         "AND status = 'FAILED' ORDER BY src_file_path"
     ).collect()
@@ -606,6 +610,32 @@ def run_backfill(
     )
     if selection.mode == "full_refresh":
         return _full_refresh(spark, config, result, confirm=confirm)
+    zips: list[Any] = []
+    run_id = f"backfill-{job_run_id or uuid.uuid4()}"
+    if config.zip is not None and selection.mode in {"files", "failed", "rescue"}:
+        # A zip named here (or, in mode failed, a zip that failed) is extracted again into its
+        # grain, and its files are reloaded by path like any file.
+        from lakeflow_framework import zip_ingest
+
+        try:
+            files, zips = zip_ingest.prepare_backfill(
+                spark,
+                catalog,
+                config,
+                selection.mode,
+                selection.files,
+                run_id=run_id,
+                dry_run=dry_run,
+            )
+        except ValueError as exc:
+            raise BackfillError(str(exc)) from None
+        if zips:
+            mode = "files" if selection.mode == "failed" else selection.mode
+            selection = Selection(mode, files=files)
+            result.warnings.append(
+                f"{len(zips)} zip(s) {'would be' if dry_run else 'were'} extracted again: "
+                + ", ".join(plan.name for plan in zips[:MAX_LISTED])
+            )
     if selection.everything and not confirm and not dry_run:
         raise BackfillError(
             "no files or dates were given, which reloads every file in "
@@ -644,7 +674,7 @@ def run_backfill(
         return result
     if not planned and not (result.missing or result.none_found):
         return result
-    update_id = f"backfill-{job_run_id or uuid.uuid4()}"
+    update_id = run_id
     result.update_id = update_id
     started = datetime.now(UTC)
     batch = str(uuid.uuid4())
@@ -701,7 +731,19 @@ def run_backfill(
         )
     if result.none_found:
         result.warnings.append(f"no file found for this request in {config.path}")
+    failed_zips: list[str] = []
+    if zips:
+        from lakeflow_framework import zip_ingest
+
+        failed_zips = zip_ingest.finish_backfill(
+            spark, catalog, config, zips, result.files, update_id=update_id, since=started
+        )
+        result.warnings.extend(f"zip did not reconcile: {item}" for item in failed_zips)
     _record(spark, config, result, started=started, update_id=update_id, batch=batch)
+    if failed_zips:
+        from lakeflow_framework.zip_ingest import ZipFailure
+
+        raise ZipFailure("; ".join(failed_zips))
     return result
 
 
@@ -763,15 +805,19 @@ def _load(
             raise BackfillError(
                 f"{bronze} has no {RESCUED_DATA} column: its format carries its own columns"
             )
+        # A fixed-width line is cut by the spec's columns, so there is no file column to compare.
+        fixed = config.file_format == "fixed_width"
         in_file = {name.lower() for name in read.columns}
-        result.not_in_file = [
-            name for name in _data_columns(spark, config) if name.lower() not in in_file
-        ]
-        extras = [name for name in read.columns if name.lower() not in have]
+        result.not_in_file = (
+            []
+            if fixed
+            else [name for name in _data_columns(spark, config) if name.lower() not in in_file]
+        )
+        extras = [] if fixed else [name for name in read.columns if name.lower() not in have]
         if extras:
             result.not_in_table = extras
             read = fold_into_rescued(read, extras)
-    staged = stage_frame(read.selectExpr("*", *file_columns(datetime.now(UTC))), config, batch)
+    staged = stage_frame(read.selectExpr(*read_columns(config, datetime.now(UTC))), config, batch)
     # A table without rules or a quarantine block has no quarantine table: its bad rows are dropped.
     quarantine = config.table_name("quarantine") if config.has_quarantine else None
     targets = [bronze, quarantine] if quarantine else [bronze]
@@ -802,7 +848,7 @@ def _load(
                 blocking,
                 this_run=False,
                 quarantine=quarantine is not None,
-                rescued=config.file_format in RESCUE_FORMATS,
+                rescued=keeps_rescued(config),
             )
         ).collect()
         files = [_as_file(row) for row in counted]
@@ -1097,7 +1143,7 @@ def _record(
         "ended_at": ended,
         "batch_id": batch,
         "job_run_id": None,
-        # Not a pipeline update, but the table's pipeline is known, and v_loads names it from this.
+        # Not a pipeline update, but the table's pipeline is known, and v_ledger names it from this.
         "update_pipeline_uuid": _known_pipeline(spark, config),
         "source_kind": config.source_kind or "",
         "run_as": config.run_as or "",

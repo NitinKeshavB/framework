@@ -146,7 +146,7 @@ What happens to a failing row is a choice: `on_fail` is `quarantine` (the defaul
 
 `rlike` matches anywhere in the value, so anchor a pattern with `^` and `$`, and write `[0-9]` instead of `\d`: a single backslash is dropped silently. `./run.sh generate` reads a rule as text. It catches an unknown column, an unapproved function, an unclosed bracket or a half-written condition, but not a regex that does not compile or a function with the wrong arguments, which would fail the whole update at load time. Run **`./run.sh check:rules <profile> <warehouse-id> [catalog]`** before a deploy that changes a rule: it evaluates every rule on a warehouse, and with a catalog also counts the rows each would quarantine. **[QUALITY_RULES.md](QUALITY_RULES.md)** has the regex guide, a copyable pattern list, every kind of check you can add (presence, length, allowed values, numbers, dates, across columns, conditional), the approved functions, the checks that are on by default, what a rule cannot do, how to test a rule against existing data before deploying, and where the results show up. `abs_gl.yaml` has a full example with two rules per column, most of them commented out. A rule with `enabled: false` stays in the spec and the registry but is not run.
 
-A file that brings a column the table does not have is handled by `source.schema_evolution` (csv, delimited, json): `rescue` (the default) keeps its values in `_rescued_data` and the file shows `WARNING`, `add_new_columns` makes it a column, `fail` stops the update and parks the file in `_failed`, and `none` ignores it. For a spec that declares no columns, `source.infer_schema` is `typed` (the default) or `strings`, which keeps every column a string. See [QUALITY_RULES.md](QUALITY_RULES.md#a-column-that-appears-in-a-file).
+A file that brings a column the table does not have is handled by `source.schema_evolution` (every volume format but yaml; fixed width refuses `add_new_columns`): `rescue` (the default) keeps its values in `_rescued_data` and the file shows `WARNING`, `add_new_columns` makes it a column, `fail` stops the update and parks the file in `_failed`, and `none` ignores it. For a spec that declares no columns, `source.infer_schema` is `typed` (the default) or `strings`, which keeps every column a string. See [QUALITY_RULES.md](QUALITY_RULES.md#a-column-that-appears-in-a-file).
 
 ## Audit columns
 
@@ -158,7 +158,7 @@ Every bronze and quarantine table carries the same audit columns. They need no s
 | `_src_row_hash` | SHA-256 of everything the source gave the row, including `_rescued_data`. An empty string and a null differ. Compare two loads of a row to see if its content changed |
 | `_batch_id` | One id for the whole pipeline run. `load_ledger.batch_id` holds the same value beside the real update id, so a row joins to its load |
 | `_ingest_timestamp` | When the pipeline wrote the row |
-| `_rescued_data` | Values that did not fit the declared columns (CSV, delimited, JSON, text) |
+| `_rescued_data` | Values that did not fit the declared columns (every volume format but yaml; for fixed width also text past the last column, under `_extra`) |
 | `_is_deleted` | Only with `delete_when` |
 
 Both tables also keep a Delta change feed for 30 days and are clustered on `_ingest_timestamp`, so a reader that wants only newer rows skips the older files. A pipeline cannot read its own update id, which is why `_batch_id` is its own id rather than the update id.
@@ -201,7 +201,7 @@ If the source is rebuilt (a full refresh, a replace, a restore), the change feed
 
 ## How a load is recorded
 
-The pipeline records its own load, once per update, in `framework_meta.load_ledger` (read it through `v_loads` / `v_ledger_detail` / `v_load_failures` — see [root README · views by usage](../README.md#query-views-by-usage)). There is one row per table per run:
+The pipeline records its own load, once per update, in `framework_meta.load_ledger` (read it through `v_ledger` / `v_ledger_detail` / `v_load_failures` — see [root README · views by usage](../README.md#query-views-by-usage)). There is one row per table per run:
 
 ```mermaid
 flowchart LR
@@ -235,12 +235,12 @@ Job runs themselves are recorded hourly by `framework_runs` (it also catches run
 
 ```sql
 SELECT dataflow, target_table, load_kind, rows_read, rows_inserted, rows_quarantined, target_status, failure_reason
-FROM <catalog>.framework_meta.v_loads WHERE job_name = 'abs_daily' ORDER BY started_at DESC;
+FROM <catalog>.framework_meta.v_ledger WHERE job_name = 'abs_daily' ORDER BY started_at DESC;
 ```
 
 ## One delivery, one pipeline, one job
 
-A delivery is how a source's data arrives: a schedule, or for file kinds a file-arrival trigger on the raw volume. Every table in a delivery, whichever team asked for it, loads in the same Lakeflow pipeline and the same job. The job refreshes the pipeline; the pipeline reads one compiled `lff.manifest` JSON for the delivery (legacy `lff.specs` still works). Deploy writes the source, its schemas, and the specs into the registry and applies their column comments in Unity Catalog (tags are parked); a run does neither. The pipeline publishes its event log as `framework_events.<job>_event_log`, and records its own counts, status, and errors in `load_ledger` / `v_loads` once per update (an event hook; no job task records load counts). The flows are drawn in [ARCHITECTURE.md](../framework_docs/ARCHITECTURE.md#flows). Different cadences from one source are separate deliveries.
+A delivery is how a source's data arrives: a schedule, or for file kinds a file-arrival trigger on the raw volume. Every table in a delivery, whichever team asked for it, loads in the same Lakeflow pipeline and the same job. The job refreshes the pipeline; the pipeline reads one compiled `lff.manifest` JSON for the delivery (legacy `lff.specs` still works). Deploy writes the source, its schemas, and the specs into the registry and applies their column comments in Unity Catalog (tags are parked); a run does neither. The pipeline publishes its event log as `framework_events.<job>_event_log`, and records its own counts, status, and errors in `load_ledger` / `v_ledger` once per update (an event hook; no job task records load counts). The flows are drawn in [ARCHITECTURE.md](../framework_docs/ARCHITECTURE.md#flows). Different cadences from one source are separate deliveries.
 
 A delivery on a file-arrival trigger watches one volume, so its tables must read the same volume. A delivery on a schedule has no such limit: its tables may read different volumes. Several tables can share one spec file with a `tables:` list (shared settings at the top, each entry overrides them). Each entry's `name` is its bronze table and, prefixed with the source system, its pipeline id, unless the entry sets `raw_to_bronze.bronze.table` or `pipeline_id`; two entries that name the same target are refused. Tables in one delivery load together, and one table that fails to register is skipped and recorded while the others still load.
 
@@ -296,11 +296,16 @@ Deploy registers each delivery's workflow, one pipeline and dataflow per table, 
 
 This bundle reads from the raw volume. It does not copy files from SFTP or SharePoint into it, so something else must, such as Lakeflow Connect, ADF, or a copy job. A `fetch` setting in `source.yaml` is rejected until that step exists. Building the Lakeflow Connect ingestions is the first item of [phase 1](../framework_docs/ROADMAP.md).
 
+## Zipped deliveries
+
+A table whose files arrive inside zips sets `source.zip`: the zips' name (`glob`), this table's files in a zip (`members`), and where its recon is (`control.where`: a control file, the first or last line of the file, or none). The generated job then extracts each zip into `<raw_path>/<grain>/` before the pipeline (`unpack_zips`) and checks each file's control count and sum after it (`reconcile_zips`). Every zip and file gets a `ledger_detail` row, with the recon in the `recon_*` columns. A zip is extracted once; reprocess one with backfill. The contract is in [Zipped deliveries](../framework_docs/END_TO_END.md#zipped-deliveries), and [framework_examples/zip_formats](../framework_examples/zip_formats/README.md) has a spec for every format and recon style.
+
 ## Known gaps
 
 - Run on a real workspace: file loads from a volume with Auto Loader on a schedule, the manifest and pipeline upload, the per-update ledger (a load, and a run with no new files), the audit columns, the change feed on `append` bronze, the silver reader in both modes, and registry descriptions.
 - Not yet run on a workspace: the file-arrival trigger, a database source (no foreign catalog yet, so database soft deletes are tested only with unit tests and a stand-in table), `scd1`, `scd2` and `delete_when` on files, and the ledger row for a run that fails.
 - Rebuilding a bronze table (a full refresh) resets its change feed, so every silver table that reads it must rebuild too (see [Curated readers](#curated-readers-only-what-is-new)).
-- `fixed_width` and `yaml` files are not supported from a raw volume yet.
+- `yaml` files are not supported from a raw volume. `fixed_width` is read as text and sliced by `fixed_columns`; it has run on local Spark only.
+- A zip table's `expect_file` check and backfill `mode=dates` still list every grain folder; narrowing them to the current grain is not built.
 - A delivery's tables share one pipeline, so one bad spec can fail the others. Splitting a busy delivery is not built.
 - The specs in `framework_examples` are for illustration. `framework_examples/consumer` and the `billing` example in `framework_examples/ingestion` both register `billing_invoices`, so do not deploy both to the same catalog.

@@ -47,12 +47,14 @@ A delivery job's main task is **refresh_pipeline**. `generate` adds another task
 | `infer_columns` | A table declares no `columns` | Registers bronze's columns in the registry after the first load, marked `source = inferred`. It never fails the job; a table already registered costs one `SELECT`. |
 | `infer_columns_refresh` | A table declares no `columns` and sets `schema_evolution: add_new_columns` | The same, after every run, so the registry follows the columns bronze gains. |
 | `batch_load` | A frozen `copy_into` or `ctas` table | Runs before the refresh. Validation rejects these methods today. |
+| `unpack_zips` | A table has a `source.zip` block | Runs before the refresh. Extracts each waiting zip into `<raw_path>/<grain>/` and records it (see [Zipped deliveries](#zipped-deliveries)). When zips failed and none could be taken, it fails and the pipeline does not run. |
+| `reconcile_zips` | A table has a `source.zip` block | Runs after the refresh and `park_failed_files`, whatever happened (`run_if: ALL_DONE`). Compares each file's control count and sum with what the pipeline read, records it, and fails the job when any zip of the run failed. |
 
-The pipeline records its own loads: an event hook inside it writes, once per update, one `load_ledger` row per registered dataflow and one `ledger_detail` row per file (or curated input), from that update's events (AUTO CDC upserts/deletes when `num_output_rows` is absent). A table with no progress, or one whose spec could not be registered, is **FAILED** with the error. Every count is a number: a load that failed or read nothing has 0, never NULL. If the pipeline is shut down before the hook finishes, the job's `park_failed_files` task (when the job has one) or the hourly `framework_runs` writes the missing update from the event log. All of it is insert-only (no MERGE); `v_loads` / `v_job_runs` keep the latest `recorded_at` per key. Use `v_loads` for recon, `ledger_detail` for what happened to each file, and `v_load_failures` for what failed and why. To resume after a failure: fix the cause, then **Repair** the failed Databricks job run (failed tasks only); Auto Loader continues from its checkpoint, so **a file that was read is not read again**: to load a blocked file, fix it and run `./run.sh backfill`. The job writes no definitions to the registry, except the inferred columns of a table whose spec declares none (`infer_columns`, through the same `append_definitions` as `registry_sync`).
+The pipeline records its own loads: an event hook inside it writes, once per update, one `load_ledger` row per registered dataflow and one `ledger_detail` row per file (or curated input), from that update's events (AUTO CDC upserts/deletes when `num_output_rows` is absent). A table with no progress, or one whose spec could not be registered, is **FAILED** with the error. Every count is a number: a load that failed or read nothing has 0, never NULL. If the pipeline is shut down before the hook finishes, the job's `park_failed_files` task (when the job has one) or the hourly `framework_runs` writes the missing update from the event log. All of it is insert-only (no MERGE); `v_ledger` / `v_job_runs` keep the latest `recorded_at` per key. Use `v_ledger` for recon, `ledger_detail` for what happened to each file, and `v_load_failures` for what failed and why. To resume after a failure: fix the cause, then **Repair** the failed Databricks job run (failed tasks only); Auto Loader continues from its checkpoint, so **a file that was read is not read again**: to load a blocked file, fix it and run `./run.sh backfill`. The job writes no definitions to the registry, except the inferred columns of a table whose spec declares none (`infer_columns`, through the same `append_definitions` as `registry_sync`).
 
 The pipeline reads its delivery from the deployed bundle. The generated pipeline sets `lff.manifest` to a compiled JSON under `.build/manifests/` (legacy `lff.specs` still works) and `lff.catalog` to the target catalog; `build_pipelines` validates with `validate_configs`. A pipeline id missing from the delivery is an error. A pipeline without either setting falls back to reading `framework_meta.v_asset_registry_current`.
 
-Whether a run succeeded and how long it took come from the Jobs API and the pipeline event log. The hourly `framework_runs` (its schedule is deployed paused in phase 1; see [MAINTAINERS.md](MAINTAINERS.md#deploy)) records them into `job_runs`, `job_task_runs`, and `pipeline_updates`. Read them through `v_job_runs`, `v_job_task_runs`, `v_pipeline_updates`, and `v_job_status`. Row counts for recon are in `v_loads`. Cost needs the optional system views.
+Whether a run succeeded and how long it took come from the Jobs API and the pipeline event log. The hourly `framework_runs` (its schedule is deployed paused in phase 1; see [MAINTAINERS.md](MAINTAINERS.md#deploy)) records them into `job_runs`, `job_task_runs`, and `pipeline_updates`. Read them through `v_job_runs`, `v_job_task_runs`, `v_pipeline_updates`, and `v_job_status`. Row counts for recon are in `v_ledger`. Cost needs the optional system views.
 
 ## How each kind loads
 
@@ -112,9 +114,42 @@ To recover a parked file:
 
 A file that is still blocked is parked again and the job output names it.
 
+### Zipped deliveries
+
+A file table whose files arrive inside zips sets `source.zip`:
+
+```yaml
+source:
+  raw_path: gl/
+  format: delimited
+  delimiter: "|"
+  zip:
+    glob: "ABS_*.zip"                       # the zips, in <volume>/<folder>/
+    members: "ABS_BCAB_GRP_PRD_{token}.dat" # this table's files in a zip
+    folder: inbound                         # the default
+    on_fail: continue                       # or block_zip
+    control:
+      where: file                           # file, inline, or none
+      file: "ABS_BCAB_GRP_PRD_{token}.ctl"  # {token} pairs a file with its control file
+      count: RECCOUNT                       # header names in the control file
+      sum: RECSUM
+      sum_column: amount                    # the bronze column summed for sum
+      delimiter: "|"
+      next_run: proceed                     # or hold
+```
+
+- **Where each file goes.** `unpack_zips` writes each member to `<raw_path>/<grain>/<zip>__<member>`, to a hidden name first and renamed when complete. The zip moves to `<volume>/_unpacked/<grain>/` with `<zip>.json`, which holds each file's recon. The grain is the run's clock in UTC: `yyyymmddhhmi` for a delivery that runs more than once a day or on file arrival, `yyyymmdd` for one that runs daily, and `yyyymm` for one that runs monthly. The table reads only `*__<members>`, so a control file is never loaded. A delivery of only zip tables watches the zip folder, so the files it extracts do not start the job again.
+- **What fails a zip before the pipeline.** A corrupt, truncated, or encrypted zip, or one that holds a zip, fails. So do a missing control file (`recon file missing: <name>`), a control file with no data file, several control rows that `control.file_column` does not tie to files, and a count or sum that is not a number. Nothing from that zip is written, for any table, and it moves to `<volume>/_failed/<grain>/`. A zip whose name was extracted before is never extracted again (`already processed`): reload it with backfill.
+- **`control.where`.** `file`: a control file in the zip, with a header. `inline`: the `first` or `last` line of the data file (csv, delimited, text, or fixed width), which is left out of the file written; `count` and `sum` are a field number from 1, or a header name. `none`: the rows loaded are the recon.
+- **`next_run`.** `proceed` takes the next zips as usual. `hold` takes no other zip for that table while a zip's latest row is FAILED. The others stay in the zip folder with `held: waiting for <zip>`, and the job fails until the failed zip is reloaded and reconciles.
+- **`on_fail`.** `continue` keeps the files that reconciled. `block_zip` takes every file of a zip with any failed file out of bronze and quarantine and records each one FAILED.
+- **Every zip and file has a row.** The zip tasks write to `ledger_detail` under an update id starting `zip-`. A zip's row has `error_message` starting `archive:`. A file's recon row keeps the pipeline's update id, so in `v_ledger_detail` it replaces the hook's row and carries the counts and the recon together: `recon_where`, `recon_source`, `recon_count`, `recon_sum`, `recon_actual_count`, `recon_actual_sum`. A file the pipeline never read is `not loaded: <path>`.
+- **Reprocess.** Run backfill with `files=<zip name or path>` (mode `files` or `rescue`), or mode `failed` with no files to take every zip whose latest row is FAILED. A corrected copy put back in the zip folder is used first, then the copy in `_failed`, then the one in `_unpacked`. The zip is extracted again into the grain it was first processed in, so the files keep their paths; the reload deletes those paths' earlier rows first, and only those. A file the earlier extraction had and the zip no longer has is taken out. The zip ends in `_unpacked/<grain>/` when it reconciles and in `_failed/<grain>/` when it does not.
+- A zip table is an append load without `dedup`, so a zip can be reloaded or taken out whole. Two tables of one delivery may take different files from the same zips. `generate` refuses two whose `members` can match the same file.
+
 ### A new column in a file
 
-`source.schema_evolution` (csv, delimited, json) sets what Auto Loader does with a column the table does not have (`cloudFiles.schemaEvolutionMode`):
+`source.schema_evolution` (csv, delimited, text, fixed width, json, parquet, avro, and excel) sets what Auto Loader does with a column the table does not have (`cloudFiles.schemaEvolutionMode`):
 
 - `rescue` (the default): its values go to `_rescued_data`, the row loads, and the file is `WARNING` in `ledger_detail`, naming the columns (`new_columns`, a warn-only check whatever `on_fail` says). To make them real columns later, add them to the spec, deploy, run the regular job once, then backfill the files with `mode=rescue`.
 - `add_new_columns`: the table gains the column, and the run's files are `WARNING`, naming each added column and its type. `infer_columns_refresh` registers it. `generate` warns unless the table sets `infer_schema: strings` or declares its columns.
@@ -186,7 +221,7 @@ A pipeline or table has one owner. Before inserting, `registry_sync` looks up th
 | `v_ownership_refusals` | Every definition `registry_sync` refused because another owner holds the name, with the holder in `failure_reason`. |
 | `v_job_status` | Each workflow and its latest run from `v_job_runs`: `RUNNING`, `SUCCEEDED`, `FAILED`, or `SKIPPED`, with the termination code. Recorded hourly by `framework_runs`. |
 | `v_ownership_conflicts` | Names with more than one owner. Empty when the rules hold. |
-| `v_loads`, `v_ledger_detail`, `v_load_failures` | Per-load recon (with `source_kind` / `run_as` / `load_kind`), child file/input drill-down, and failure reasons for repair. |
+| `v_ledger`, `v_ledger_detail`, `v_load_failures` | Per-load recon (with `source_kind` / `run_as` / `load_kind`), child file/input drill-down, and failure reasons for repair. |
 | `v_metadata_drift` | Each declared schema, table, or column tag, or column comment, that Unity Catalog (`<catalog>.information_schema`) lacks or holds differently. `securable` says which. Empty once `registry_sync` has run after the schemas and tables exist. |
 
 Example: the latest status for every billing job.
@@ -207,7 +242,7 @@ Pipeline event logs give row and rule counts and pipeline update states, the Job
 | Table or view | Built by | What it holds |
 | --- | --- | --- |
 | `<job_name>_event_log` | Each ingestion pipeline (`event_log` on the generated resource) | The pipeline's own event log, published to Unity Catalog |
-| `load_ledger`, `v_loads` | The pipeline's event hook (`pipeline_metrics`), once per update; `framework_backfill`; the job's `park_failed_files` task and the hourly `framework_runs` for an update whose hook was cut off | Central recon SoR: one row per registered dataflow; `source_kind`, `run_as`, `load_kind` (regular\|backfill\|catchup); counts always numbers (`rows_read`, `rows_inserted`, `rows_updated`, `rows_deleted`, `rows_quarantined`, `rows_dropped`, `files_read`, `files_failed`); FAILED with the error when a table fails, cannot register, has a blocked file, stopped on a new column, got no file, or got an empty file. `v_loads` reads the hot table (about 90 days); `archive_hot` moves older rows to `load_ledger_archive` |
+| `load_ledger`, `v_ledger` | The pipeline's event hook (`pipeline_metrics`), once per update; `framework_backfill`; the job's `park_failed_files` task and the hourly `framework_runs` for an update whose hook was cut off | Central recon SoR: one row per registered dataflow; `source_kind`, `run_as`, `load_kind` (regular\|backfill\|catchup); counts always numbers (`rows_read`, `rows_inserted`, `rows_updated`, `rows_deleted`, `rows_quarantined`, `rows_dropped`, `files_read`, `files_failed`); FAILED with the error when a table fails, cannot register, has a blocked file, stopped on a new column, got no file, or got an empty file. `v_ledger` reads the hot table (about 90 days); `archive_hot` moves older rows to `load_ledger_archive` |
 | `ledger_detail`, `v_ledger_detail` | The same writers | Child unit-of-work (`detail_kind=file` or `input`): status (`PROCESSED`, `WARNING`, `FAILED`), counts, rules, `error_message` (`blocked by fail rule(s): ...`, `schema drift: ...`, `file has no rows`, `file not found`, or the warning for a file with rescued values or added columns), and `load_kind` |
 | `v_load_failures` | Views over loads + job/task runs | What failed and why (`failure_reason`, task, run page) for repair |
 | `job_runs`, `v_job_runs`, `v_job_status` | The hourly `framework_runs` job | Append-only run events; `v_job_runs` keeps latest per `(job_id, run_id)` |
@@ -216,9 +251,9 @@ Pipeline event logs give row and rule counts and pipeline update states, the Job
 | `v_job_costs`, `v_pipeline_costs` | `framework_system_views`, only when `system_views` is `true` | DBUs and list cost per job run and per pipeline update, from `system.billing.usage` and `list_prices` |
 | `v_observed_lineage` | `framework_system_views`, only when `system_views` is `true` | What `system.access.table_lineage` saw each bronze and quarantine table read, next to the declared raw source: `declared`, `undeclared`, or `not_observed`. The registry's link and flow rows stay the declared intent. |
 
-Quality rules are checked on the private staging table. Pass and fail counts per rule are in the pipeline's event log (`flow_progress`), not in the ledger; the ledger has the row counts per action. Recon SoR is `load_ledger` / `v_loads`, written by the pipeline itself.
+Quality rules are checked on the private staging table. Pass and fail counts per rule are in the pipeline's event log (`flow_progress`), not in the ledger; the ledger has the row counts per action. Recon SoR is `load_ledger` / `v_ledger`, written by the pipeline itself.
 
-**Reading the ledger when a job is green.** A job can succeed and its load still be `FAILED`: a table that expects a file got none, or got one with no rows (`source.expect_file`, on by default in a scheduled delivery), and a backfill that hit a blocked, missing or empty file. A job fails only when a file breaks a `fail` rule, or when something is really broken. Watch `v_load_failures` (or `v_loads WHERE target_status = 'FAILED'`), not only the job status. The pipelines run with their own restart of a failed update turned off (`pipelines.numUpdateRetryAttempts = 0`), because a restart would find a blocked file already read and finish, hiding the failure.
+**Reading the ledger when a job is green.** A job can succeed and its load still be `FAILED`: a table that expects a file got none, or got one with no rows (`source.expect_file`, on by default in a scheduled delivery), and a backfill that hit a blocked, missing or empty file. A job fails only when a file breaks a `fail` rule, or when something is really broken. Watch `v_load_failures` (or `v_ledger WHERE target_status = 'FAILED'`), not only the job status. The pipelines run with their own restart of a failed update turned off (`pipelines.numUpdateRetryAttempts = 0`), because a restart would find a blocked file already read and finish, hiding the failure.
 
 Deployed job and pipeline names carry a prefix (`[dev <user>] ` in dev, `[fdh] ` in prod). `framework_runs` matches a job on its `lakeflow_framework_workflow` tag, which the generator sets to the job name, and a pipeline update on the name of the event log it is in. Prefer granting that identity `SELECT` on `system.lakeflow` so catch-up is one MERGE; without it the Jobs API fallback needs `CAN_VIEW` on the delivery jobs. The Jobs API keeps 60 days of runs, and `job_runs` keeps them after that.
 
@@ -230,7 +265,7 @@ Deployed job and pipeline names carry a prefix (`[dev <user>] ` in dev, `[fdh] `
 -- rows read and loaded for any layer (append-only ledger, not a table scan)
 SELECT job_name, layer, target_table, quarantine_table, load_kind, started_at,
        rows_read, rows_inserted, rows_updated, rows_quarantined, rows_dropped, failure_reason
-FROM framework_meta.v_loads
+FROM framework_meta.v_ledger
 WHERE target_table ILIKE '%finance_abs'
 ORDER BY started_at DESC;
 ```
@@ -306,7 +341,9 @@ None of the following has run on Databricks yet. The code assumes them:
 - `performance_target: STANDARD` on generated and framework jobs. Every job runs `PERFORMANCE_OPTIMIZED` until go-live.
 - Federated tables as a pipeline source, and `merge` as a snapshot flow.
 - COPY INTO as a job statement before the pipeline.
-- Excel `headerRows` and `dataAddress` without `schemaLocation`.
+- Excel `headerRows` and `dataAddress` without `schemaLocation`, and Excel with `rescuedDataColumn` and a `cloudFiles.schemaEvolutionMode` other than `none`.
+- Parquet and avro with `rescue` as the default `schema_evolution` (Auto Loader's own default for them is `addNewColumns`), and fixed-width files sliced by `substring` with bad values and a tail kept in `_rescued_data` (run on local Spark only).
+- The zip tasks on a volume: `unpack_zips` and `reconcile_zips` reading and writing through the `/Volumes` FUSE path from serverless job tasks, `{{job.run_id}}` as a task parameter, a file-arrival trigger on the zip folder, and `ledger_detail` gaining the six recon columns by `ALTER TABLE ... ADD COLUMN ... AFTER`. Unpack, pairing, inline lines, hold, reprocess and recon are tested with real zips on a local folder and the sample ABS and Club Marine files.
 - `DESCRIBE DETAIL` `numRecords` on streaming tables and materialized views.
 - Workspace concurrency if many pipelines run together.
 - A streaming read of an event log table.

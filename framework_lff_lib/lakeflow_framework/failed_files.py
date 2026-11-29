@@ -271,7 +271,8 @@ def read_by_pipeline(spark: Any, catalog: str, pipeline_id: str, paths: list[str
 
     The ledger says so: a pipeline update recorded the file in ``ledger_detail``. A backfill's own
     rows do not count (its update id starts with ``backfill-``), because a backfill does not move the
-    pipeline's checkpoint. A file the pipeline has not read is one its next run would read.
+    pipeline's checkpoint, nor do the rows a zip task writes (``zip-``) for a file it extracted. A
+    file the pipeline has not read is one its next run would read.
     """
 
     meta = f"{require_catalog(catalog)}.framework_meta"
@@ -284,7 +285,7 @@ def read_by_pipeline(spark: Any, catalog: str, pipeline_id: str, paths: list[str
             spark.sql(
                 f"SELECT DISTINCT src_file_path FROM {meta}.ledger_detail "
                 f"WHERE dataflow = {sql_string(pipeline_id)} AND update_id NOT LIKE 'backfill-%' "
-                f"AND src_file_path IN ({listed})"
+                f"AND update_id NOT LIKE 'zip-%' AND src_file_path IN ({listed})"
             )
         )
         found.update(plain_path(str(row["src_file_path"])) for row in rows)

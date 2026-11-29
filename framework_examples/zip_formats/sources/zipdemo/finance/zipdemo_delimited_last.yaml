@@ -1,0 +1,36 @@
+# delimited files in a zip; recon: the last line of the data file (stripped before load).
+pipeline_id: zipdemo_delimited_last
+domain: finance
+data_domain: zip_examples
+team: finance_squad
+technical_owner: zipdemo.owner@jll.com
+layer: bronze
+job_name: zipdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: delimited_last/
+  format: delimited
+  delimiter: "|"
+  header: true
+  schema_evolution: rescue
+  zip:
+    glob: "DELIMITED_LAST_*.zip"
+    members: "delimited_*.dat"
+    control:
+      where: inline
+      line: last
+      count: 2                            # field 2 of the recon line, counting from 1
+      sum: 3
+      sum_column: amount
+
+raw_to_bronze:
+  bronze: {schema: zipdemo_bronze, table: delimited_last}
+  columns:
+    - {name: record_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: zipdemo_quarantine}

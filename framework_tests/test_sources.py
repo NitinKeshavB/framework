@@ -613,8 +613,8 @@ def test_volume_spec_problems_are_named(tmp_path: Path) -> None:
     with pytest.raises(ConfigValidationError) as caught:
         validate_configs([path], catalog="framework_dev")
     assert "not a full path" in " ".join(caught.value.errors)
-    fixed = _volume_spec(source="  raw_path: things/\n  format: fixed_width\n")
-    path = _write(folder, FILE_SOURCE, "files_things.yaml", fixed)
+    yaml_file = _volume_spec(source="  raw_path: things/\n  format: yaml\n")
+    path = _write(folder, FILE_SOURCE, "files_things.yaml", yaml_file)
     with pytest.raises(ConfigValidationError) as caught:
         validate_configs([path], catalog="framework_dev")
     assert "not supported from a raw volume" in " ".join(caught.value.errors)

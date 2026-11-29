@@ -1,0 +1,37 @@
+# delimited files in a zip; recon: a control file per data file, paired by {token}.
+pipeline_id: zipdemo_delimited_ctl
+domain: finance
+data_domain: zip_examples
+team: finance_squad
+technical_owner: zipdemo.owner@jll.com
+layer: bronze
+job_name: zipdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: delimited_ctl/
+  format: delimited
+  delimiter: "|"
+  header: true
+  schema_evolution: rescue
+  zip:
+    glob: "DELIMITED_CTL_*.zip"
+    members: "delimited_{token}.dat"
+    control:
+      where: file
+      file: "delimited_{token}.ctl"         # same token as the data file
+      count: RECCOUNT                     # header names of the control file
+      sum: RECSUM
+      sum_column: amount
+      delimiter: "|"
+
+raw_to_bronze:
+  bronze: {schema: zipdemo_bronze, table: delimited_ctl}
+  columns:
+    - {name: record_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: zipdemo_quarantine}

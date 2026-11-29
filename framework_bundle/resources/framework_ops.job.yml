@@ -181,4 +181,4 @@ resources:
             dependencies:
               - ../../framework_lff_lib/dist/*.whl
 
-    # Recon is load_ledger / ledger_detail / v_loads, written by each pipeline's event hook.
+    # Recon is load_ledger / ledger_detail / v_ledger, written by each pipeline's event hook.

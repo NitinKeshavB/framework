@@ -9,6 +9,8 @@ flowchart LR
   gen --> real["Move pattern into framework_ingestion"]
 ```
 
+[zip_formats](zip_formats/README.md) holds one spec per file format (csv, delimited, text, fixed width, json, parquet, avro, excel) and recon style for files that arrive inside zips: a control file per data file, one manifest control file, the first or last line of the file, or none. It is not deployed; `framework_tests/test_zip_examples.py` validates, generates and unpacks every one.
+
 Platform flow and kinds: [Lucidchart](https://lucid.app/lucidchart/4713f75e-9ce7-407b-a31c-5444a17b9ec9/edit) · [root README](../README.md).
 
 `consumer` is the original single-bundle example: YAML under `configs/bronze`, a one-line pipeline file under `pipelines`, and two hand-written jobs (`finance_ingest` and `example_loads`). It uses the `cloud_files` shape, where files land in a raw table first. Those methods are not in the MVP, so its tests and batch runner validate with `allow_frozen=True`.

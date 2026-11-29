@@ -1,0 +1,31 @@
+# text files in a zip; recon: the last line of the data file (stripped before load).
+pipeline_id: zipdemo_text_last
+domain: finance
+data_domain: zip_examples
+team: finance_squad
+technical_owner: zipdemo.owner@jll.com
+layer: bronze
+job_name: zipdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: text_last/
+  format: text
+  schema_evolution: rescue
+  zip:
+    glob: "TEXT_LAST_*.zip"
+    members: "text_*.txt"
+    control:
+      where: inline
+      line: last
+      count: 2                            # field 2 of the recon line, counting from 1
+
+raw_to_bronze:
+  bronze: {schema: zipdemo_bronze, table: text_last}
+  columns:
+    - {name: value, type: string}
+
+quarantine: {schema: zipdemo_quarantine}

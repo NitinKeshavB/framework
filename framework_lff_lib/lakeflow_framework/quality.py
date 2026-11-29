@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
 from lakeflow_framework.config import SCHEMA_EVOLUTION_FORMATS, PipelineConfig
-from lakeflow_framework.load import RESCUE_FORMATS
+from lakeflow_framework.load import keeps_rescued
 
 # Each rule is evaluated once, into this column. Pass, fail, and expectations all read it.
 DQ_COLUMN = "_dq_failed_rules"
@@ -280,14 +280,16 @@ def compile_rules(config: PipelineConfig) -> list[CompiledRule]:
             f"TRY_CAST({column.name} AS {column.type_name}) IS NOT NULL OR {column.name} IS NULL"
         )
         rules.append(CompiledRule(f"cast_{column.name}", expression, "type", type_action))
-    if (
-        config.load_method in {"autoloader", "volume_files"}
-        and config.file_format in RESCUE_FORMATS
-    ):
-        conforms, no_new = schema_expressions(column.name for column in config.columns)
+    if config.load_method in {"autoloader", "volume_files"} and keeps_rescued(config):
+        known = [column.name for column in config.columns]
+        known += [column.name for column in config.fixed_columns if column.name not in known]
+        conforms, no_new = schema_expressions(known)
         rules.append(CompiledRule("schema_conformance", conforms, "schema", schema_action))
         if config.file_format in SCHEMA_EVOLUTION_FORMATS and config.schema_evolution == "rescue":
             rules.append(CompiledRule("new_columns", no_new, "schema", "warn"))
+        elif config.file_format == "fixed_width" and config.schema_evolution == "fail":
+            # Auto Loader does not cut these lines, so it cannot stop on them: the file is blocked.
+            rules.append(CompiledRule("new_columns", no_new, "schema", "fail"))
     return rules
 
 

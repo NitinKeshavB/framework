@@ -5,7 +5,7 @@ Central recon for bronze, silver, gold (and product). Runs even when refresh_pip
 the latest update's ``flow_progress``: every dataflow gets one ledger row, ``FAILED`` when the
 event log is missing or has nothing for that dataflow (including partial delivery failures).
 AUTO CDC metrics use ``num_upserted_rows`` / ``num_deleted_rows`` when ``num_output_rows`` is
-absent. No MERGE. Retries may append again; ``v_loads`` keeps the latest ``recorded_at``.
+absent. No MERGE. Retries may append again; ``v_ledger`` keeps the latest ``recorded_at``.
 """
 
 from __future__ import annotations

@@ -77,7 +77,9 @@ def test_price_book_limits_the_parquet_batch():
 
     assert options["pathGlobFilter"] == "*.parquet"
     assert options["cloudFiles.maxFilesPerTrigger"] == "100"
-    assert "rescuedDataColumn" not in options
+    # parquet keeps a new column in _rescued_data like a csv (schema_evolution rescue, the default)
+    assert options["rescuedDataColumn"] == "_rescued_data"
+    assert options["cloudFiles.schemaEvolutionMode"] == "rescue"
 
 
 def test_excel_copy_into_is_rejected_before_a_cluster_starts():

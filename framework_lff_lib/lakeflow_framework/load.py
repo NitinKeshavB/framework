@@ -27,7 +27,7 @@ SPARK_FORMAT = {
     "avro": "avro",
     "excel": "excel",
 }
-RESCUE_FORMATS = {"csv", "delimited", "json", "text"}
+RESCUE_FORMATS = {"csv", "delimited", "json", "text", "parquet", "avro", "excel"}
 # Formats whose columns land as strings or inferred types. Parquet and Avro carry their own types.
 HINT_FORMATS = {"csv", "delimited", "json"}
 COPY_FORMAT = {
@@ -40,6 +40,15 @@ COPY_FORMAT = {
     "parquet": "PARQUET",
     "avro": "AVRO",
 }
+
+
+def keeps_rescued(config: PipelineConfig) -> bool:
+    """Whether the rows read carry ``_rescued_data``. Auto Loader adds it for ``RESCUE_FORMATS``; a
+    fixed-width volume read builds it from the line (see ``pipeline.read_columns``)."""
+
+    return config.file_format in RESCUE_FORMATS or (
+        config.file_format == "fixed_width" and config.load_method == "volume_files"
+    )
 
 
 @dataclass(frozen=True)
@@ -100,7 +109,6 @@ class AutoLoader(LoadStrategy):
                 options["multiLine"] = "true"
             options["mode"] = "PERMISSIVE"
         if config.file_format == "excel":
-            options["cloudFiles.schemaEvolutionMode"] = "none"
             options["headerRows"] = str(config.header_rows if config.header_rows is not None else 1)
             options["dataAddress"] = config.data_address or ""
         if config.path_glob:

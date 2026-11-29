@@ -34,16 +34,17 @@ from lakeflow_framework.config import (
     SPECS_SETTING,
     SRC_FILE_NAME,
     SRC_FILE_PATH,
+    SRC_ROW_HASH,
     ConfigValidationError,
     PipelineConfig,
     config_from_document,
     validate_configs,
 )
 from lakeflow_framework.load import (
-    RESCUE_FORMATS,
     ROW_HASH_EXPR,
     _projection,
     get_strategy,
+    keeps_rescued,
     projection_exprs,
 )
 from lakeflow_framework.pipeline_metrics import Dataflow, UpdateRecorder
@@ -727,6 +728,8 @@ def stops_on_drift(config: PipelineConfig) -> bool:
         is_file_load(config)
         and config.schema_evolution == "fail"
         and config.file_format in SCHEMA_EVOLUTION_FORMATS
+        # A fixed-width line is cut by the framework, so extra text blocks its file (a fail rule).
+        and config.file_format != "fixed_width"
     )
 
 
@@ -910,6 +913,55 @@ def file_columns(loaded_at: datetime | None = None) -> list[str]:
     ]
 
 
+# Rescued text that is past the last fixed-width column, under this key.
+FIXED_EXTRA = "_extra"
+
+
+def read_columns(config: PipelineConfig, loaded_at: datetime | None = None) -> list[str]:
+    """What a volume read selects before staging: the file's columns and ``file_columns``.
+
+    A fixed-width file is read as lines (``value``) and cut into the spec's ``fixed_columns``. A
+    piece that does not fit its declared type is NULL and kept in ``_rescued_data`` under its column
+    name, and the text past the last column under ``_extra`` unless ``schema_evolution`` is none, as
+    Auto Loader does for a csv. The hash is of the line the columns were cut from.
+    """
+
+    if config.file_format != "fixed_width":
+        return ["*", *file_columns(loaded_at)]
+    types = {column.name: column.type_name for column in config.columns}
+    fields: list[str] = []
+    rescued: list[str] = []
+    for column in config.fixed_columns:
+        piece = f"substring(value, {column.start}, {column.length})"
+        type_name = types.get(column.name, "string")
+        if type_name.lower() == "string":
+            fields.append(f"{piece} AS {column.name}")
+            continue
+        typed = f"TRY_CAST({piece} AS {type_name})"
+        fields.append(f"{typed} AS {column.name}")
+        rescued += [
+            sql_string(column.name),
+            f"CASE WHEN {typed} IS NULL AND nullif(trim({piece}), '') IS NOT NULL THEN {piece} END",
+        ]
+    if config.schema_evolution != "none":
+        end = max(column.start + column.length - 1 for column in config.fixed_columns)
+        rescued += [
+            sql_string(FIXED_EXTRA),
+            f"CASE WHEN length(value) > {end} THEN substring(value, {end + 1}) END",
+        ]
+    kept = (
+        f"map_filter(map({', '.join(rescued)}), (key, piece) -> piece IS NOT NULL)"
+        if rescued
+        else "CAST(map() AS MAP<STRING, STRING>)"
+    )
+    return [
+        *fields,
+        f"CASE WHEN size({kept}) > 0 THEN to_json({kept}) END AS {RESCUED_DATA}",
+        f"sha2(value, 256) AS {SRC_ROW_HASH}",
+        *file_columns(loaded_at)[1:],
+    ]
+
+
 def stage_frame(frame: Any, config: PipelineConfig, batch: str | None = None) -> Any:
     """The staging step: audit columns, the rules each row failed, and what each row's failures
     mean for it. The main pipeline and a backfill both run exactly this, so a row is judged the
@@ -947,7 +999,9 @@ def _register(graph: Graph, pipelines: Any, spark: Any, config: PipelineConfig) 
     def _read_source() -> Any:
         if config.load_method == "volume_files":
             frame = _read_files()
-            extra = file_columns()
+            return (
+                frame.selectExpr(*read_columns(config)) if hasattr(frame, "selectExpr") else frame
+            )
         elif config.load_method == "database_table":
             frame = spark.read.table(config.source_reference())
             extra = [ROW_HASH_EXPR, f"current_timestamp() AS {INGEST_TIMESTAMP}"]
@@ -1010,7 +1064,7 @@ def _register(graph: Graph, pipelines: Any, spark: Any, config: PipelineConfig) 
                     staged.name,
                     files_dataset.detail["blocking"],
                     quarantine=config.has_quarantine,
-                    rescued=config.file_format in RESCUE_FORMATS,
+                    rescued=keeps_rescued(config),
                 )
             )
 

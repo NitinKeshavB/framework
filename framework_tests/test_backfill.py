@@ -526,7 +526,7 @@ def test_a_table_that_never_loaded_is_still_recorded_without_a_pipeline(
 
 def test_v_loads_names_the_pipeline_of_a_load_that_was_not_a_pipeline_update() -> None:
     ddl = (JOB.parents[1] / "sql" / "framework_meta.sql").read_text(encoding="utf-8")
-    view = ddl.split("framework_meta.v_loads AS", 1)[1].split("CREATE OR REPLACE VIEW", 1)[0]
+    view = ddl.split("framework_meta.v_ledger AS", 1)[1].split("CREATE OR REPLACE VIEW", 1)[0]
     # the update's own name first, then the pipeline's name by id, then by job
     assert "coalesce(pu.pipeline_name, by_id.pipeline_name, by_job.pipeline_name)" in view
     # one row per key in each, so no load is repeated

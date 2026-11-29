@@ -1,0 +1,37 @@
+# fixed_width files in a zip; recon: the first line of the data file (stripped before load).
+pipeline_id: zipdemo_fixed_width_first
+domain: finance
+data_domain: zip_examples
+team: finance_squad
+technical_owner: zipdemo.owner@jll.com
+layer: bronze
+job_name: zipdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: fixed_width_first/
+  format: fixed_width
+  fixed_columns:
+    - {name: record_id, start: 1, length: 6}
+    - {name: amount, start: 7, length: 10}
+  schema_evolution: rescue
+  zip:
+    glob: "FIXED_WIDTH_FIRST_*.zip"
+    members: "fixed_width_*.txt"
+    control:
+      where: inline
+      line: first
+      count: 2                            # field 2 of the recon line, counting from 1
+      sum: 3
+      sum_column: amount
+
+raw_to_bronze:
+  bronze: {schema: zipdemo_bronze, table: fixed_width_first}
+  columns:
+    - {name: record_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: zipdemo_quarantine}

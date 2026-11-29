@@ -34,6 +34,7 @@ Each module imports only the ones listed; "on first use" means the import is ins
 | `load_catchup` | `load_metrics`, `metadata`, `pipeline_metrics`, `sqlnames`; `backfill`, `failed_files`, `load` on first use | Replays a cut-off update's event log through the same recorder and writes its rows (`framework_runs` hourly, and the job's own `park_failed_files` task) |
 | `failed_files` | `config`, `sqlnames`; `pipeline`, `backfill` on first use | Moves blocked files to `<volume>/_failed/` and backfilled files to `<volume>/_backfilled/`, and back again |
 | `backfill` | `config`, `failed_files`, `load`, `pipeline`, `pipeline_metrics`, `quality`, `sqlnames`, `volume_listing`; `metadata` on first use | Reloads chosen files of one table through the pipeline's own staging step (modes `files`, `dates`, `failed`, `rescue`), or starts a full refresh of it |
+| `zip_ingest` | `config`, `failed_files`, `sqlnames`; `pipeline_metrics`, `load_catchup` on first use | Zipped deliveries: extracts each zip into `<raw_path>/<grain>/`, pairs and reads control records, moves the zip to `_unpacked` or `_failed`, reconciles each file after the load (`block_zip`), and reprocesses a zip for backfill. Writes only `ledger_detail` rows, under a `zip-` update id |
 | `infer_columns` | `metadata`, `registry`, `sqlnames`; `backfill` on first use | Registers the columns of a table whose spec declares none, from bronze, after a load (`source = inferred`) |
 | `expand` | `config`, `load`, `pipeline`, `pipeline_metrics`, `quality` | Writes out the Python and SQL one append table's pipeline builds, for review (`lakeflow-framework expand`); not deployed |
 | `rule_check` | `config`, `sqlnames` | Runs every quality rule on a SQL warehouse before deploy (`check:rules`) |
@@ -84,6 +85,14 @@ flowchart TD
   trigger[schedule or file arrival] --> batchLoad["batch_load (COPY INTO and CTAS specs only)"]
   batchLoad --> refresh[refresh_pipeline]
   trigger -. no batch specs .-> refresh
+  trigger -.->|"tables with source.zip"| unpack["unpack_zips"]
+  inbound["&lt;volume&gt;/inbound/*.zip"] --> unpack
+  unpack -->|"members"| rawGrain["&lt;raw_path&gt;/&lt;grain&gt;/&lt;zip&gt;__&lt;member&gt;"]
+  unpack -->|"zip + manifest"| unpacked["&lt;volume&gt;/_unpacked/&lt;grain&gt;/"]
+  unpack -->|"bad zip, missing ctl, already processed"| zipFailed["&lt;volume&gt;/_failed/&lt;grain&gt;/"]
+  unpack -->|"one archive row per zip (zip- update)"| ledger
+  unpack --> refresh
+  rawGrain --> refresh
   specs["lff.manifest (compiled delivery JSON)"] --> refresh
   refresh --> tables[(staged, bronze, quarantine, and per-file views)]
   refresh --> eventLog[("&lt;job&gt;_event_log")]
@@ -95,6 +104,11 @@ flowchart TD
   eventLog --> park
   park -->|"this update, if the hook wrote nothing"| ledger
   park --> failed["&lt;volume&gt;/_failed/"]
+  refresh -.->|"tables with source.zip, even if the refresh failed"| recon[reconcile_zips]
+  park -.-> recon
+  unpacked -->|"manifest: control count and sum"| recon
+  recon -->|"recon_* on each file's row; block_zip deletes the zip's rows"| ledger
+  recon -->|"any zip failed"| jobFails[job fails]
   eventLog --> catchUp["framework_runs, hourly"]
   catchUp --> ledger
   catchUp --> jobRuns[(job_runs, pipeline_updates)]
@@ -105,6 +119,7 @@ The job's main task is **refresh_pipeline**. (Frozen `cloud_files` methods add *
 
 - **infer_columns**, for tables whose spec declares no columns. After the load it reads bronze's (and quarantine's) columns from Unity Catalog and registers them in `asset_registry`, marked `source = inferred`, once. **infer_columns_refresh** does the same after every run for such tables with `schema_evolution: add_new_columns`, so the registry follows bronze. Neither ever fails the job.
 - **park_failed_files**, for tables with a `fail` rule or `schema_evolution: fail`. It runs even when the refresh failed (`run_if: ALL_DONE`). It first writes this job's update to the ledger if the hook did not (`catch_up_loads`, kept `regular`), then parks the blocked files (below).
+- **unpack_zips** (before the refresh) and **reconcile_zips** (after it and after parking, `run_if: ALL_DONE`), for tables with `source.zip`. The pipeline reads the extracted files like any other; the hook is unchanged. See [Zipped deliveries](END_TO_END.md#zipped-deliveries).
 
 None of them records the load counts. The pipeline records its own loads: an **event hook** inside the pipeline folds the update's events into one `load_ledger` row per table and one `ledger_detail` row per file (or curated input), and writes both at the same time. Every count is a number, and a table that failed or could not register is `FAILED` with the error. The hook starts as soon as every flow of the delivery has finished, because serverless can shut the pipeline down within seconds of a failure and cancel a write still running. If a write is cut off anyway, the update has no `load_ledger` row, and the hourly `framework_runs` (or the job's `park_failed_files` task) finds it from the event log and writes it through the same recorder, with the same checks: the rules and `expect_file` come from the registry. An update stopped by schema drift is not written by the hook at all, because the file's rows must be counted first; `park_failed_files` writes it. Insert only; no MERGE; no full scan of target tables. The pipeline validates its deployed spec files itself, so a run neither writes nor waits on the registry for specs. **A pipeline's own restart of a failed update is turned off** (`pipelines.numUpdateRetryAttempts` is `0` in the generated pipeline): a restart would find the files already read and finish, hiding a failure the first attempt had.
 
@@ -130,7 +145,7 @@ A table loaded from **files** with a `fail`, `drop`, or `warn` rule gets `<pipel
 
 - **Per-file counts.** A table with `<pipeline_id>_files` reads its exact numbers. A blocked file of 80,000 rows with 3 bad reads 80,000, 3 quarantined and 79,997 dropped, because its good rows are in neither bronze nor quarantine. A file's `rows_dropped` is its `drop` rows plus its blocked rows. Any other file table is counted from the run's rows in bronze and in quarantine, by `_batch_id` (with a bound on the load time both tables are clustered on), grouped by `_src_file_path`: a file's loaded rows are its bronze rows, its quarantined rows are its quarantine rows, `rows_read` is their sum, and its `rows_dropped` is 0 (with one file in the run, it takes the table's). The table's `rows_dropped` comes from the flows (`rows_read - rows_inserted - rows_quarantined`). For a table that keeps history by key (Auto CDC), bronze holds the latest row per key, so a file's loaded count is the rows of the run that are still there.
 - **`fail` rules.** One row that breaks a `fail` rule blocks its whole file. `<pipeline_id>_files` marks the file `FAILED`, the valid view that feeds bronze leaves out every row of it (a left anti-join on the blocked files), and its bad rows are in quarantine. `<pipeline_id>_blocked_check` is a materialized view over the blocked files with an `expect_all_or_fail`. It runs after bronze and quarantine have finished, so the file is already marked read when it fails the update: a failing load flow would leave Auto Loader's checkpoint behind and the next run would read the file again. The other files load and are `PROCESSED` (or `WARNING`). The file is `FAILED` in `ledger_detail` with `error_message` `blocked by fail rule(s): <rules>`, the table's `load_ledger` row is `FAILED` with the files and rules named, and the job fails. The good rows of a blocked file count in the file's and the table's `rows_dropped`. When no file shows the bad rows, the `load_ledger` row is still `FAILED`, from the staged flow's own expectation counts in the event log.
-- **Schema evolution.** `source.schema_evolution` (csv, delimited, and JSON) says what a file with a column the table does not have does. `rescue`, the default, keeps the values in `_rescued_data`; the added `new_columns` check only warns, so the row loads and its file is `WARNING`. `add_new_columns` makes it a column of bronze; the files of that run are `WARNING`, naming each added column and its type. `fail` stops the update: nothing of the run loads, the file is `FAILED` with an `error_message` that starts `schema drift`, and it is parked like a blocked file. `none` ignores the column. A value that does not fit its column is the `schema_conformance` check, which follows `on_fail`.
+- **Schema evolution.** `source.schema_evolution` (every volume format but yaml; fixed width refuses `add_new_columns`) says what a file with a column the table does not have does. `rescue`, the default, keeps the values in `_rescued_data`; the added `new_columns` check only warns, so the row loads and its file is `WARNING`. `add_new_columns` makes it a column of bronze; the files of that run are `WARNING`, naming each added column and its type. `fail` stops the update: nothing of the run loads, the file is `FAILED` with an `error_message` that starts `schema drift`, and it is parked like a blocked file. `none` ignores the column. A value that does not fit its column is the `schema_conformance` check, which follows `on_fail`.
 - **Keeping a backfilled file from being loaded twice.** A backfill loads files outside the pipeline, so the pipeline's checkpoint does not know them. A file the pipeline has not read is moved to `<volume>/_backfilled/` after the load, so the next regular run never lists it. A file the pipeline already read (the ledger holds a pipeline update for it) is left alone, because its checkpoint covers it. A backfill `full_refresh` brings the set-aside files back before it starts. A regular update that reads a file the ledger already holds is a reload (a full refresh), and the hook records it with `load_kind = 'backfill'`.
 - **Parking the blocked file.** After the refresh, the job task `park_failed_files` moves each file to `/Volumes/<catalog>/<schema>/<volume>/_failed/` whose latest `ledger_detail` row (last 30 days) is `FAILED` with an `error_message` that starts `blocked by fail rule` or `schema drift`, or that `<pipeline_id>_files` marks `FAILED` (which does not wait for the ledger row). The file sits at the root of its volume, keeping its path below the volume (a file at `<volume>/invoices/a.csv` is parked as `<volume>/_failed/invoices/a.csv`, so tables that share a volume never collide). Auto Loader and the volume listing skip a folder that starts with an underscore, so the file is never read again and never counts as a new arrival; Auto Loader runs with `ignoreMissingFiles` so a file moved mid-run does not fail the next one. A backfill reads only the files in the table's folder and parks any it blocks. It moves a file back out of `_failed` only when the user names it (`mode=files` or `mode=rescue`) or runs `mode=failed`, loads it through the rules, and parks it again if it is still blocked.
 - **Expected files.** When the table expects a file each run (`source.expect_file`), the hook lists the volume (names, sizes and arrival times only), keeps the files that arrived after the previous regular run started (less five minutes), and compares them with the run's per-file counts and with `ledger_detail`. A run with no file, or a file with no rows, is `FAILED` while the job still succeeds. A replay by the catch-up runs the same check: it reads `expect_file`, the volume path, and the `fail` rules from the registry, and uses `<pipeline_id>_files` when that update built it.
@@ -145,7 +160,7 @@ flowchart LR
   ingestionPipelines -->|event hook| ledger[(load_ledger, ledger_detail)]
   parkTask[park_failed_files task] -->|"its own update, if missing"| ledger
   backfillJob[framework_backfill] --> ledger
-  ledger --> loads[v_loads]
+  ledger --> loads[v_ledger]
   loads --> failures[v_load_failures]
   jobsApi[(Jobs API)] --> runsJob[framework_runs, hourly]
   runsJob -->|updates the hook did not record| ledger
@@ -353,7 +368,7 @@ What each table the pipeline writes holds, beyond the spec's `columns`:
 
 | Table | Extra columns | Rows |
 | --- | --- | --- |
-| `<pipeline_id>_staged` | `_src_file_path`, `_src_file_name` (files), `_src_row_hash`, `_ingest_timestamp`, `_rescued_data` (Auto Loader on CSV, delimited, JSON, text), `_dq_failed_rules`, `_dq_result` (files); `_batch_id`, and `_is_deleted` when the spec sets `delete_when`, are added when the row is staged | Every source row |
+| `<pipeline_id>_staged` | `_src_file_path`, `_src_file_name` (files), `_src_row_hash`, `_ingest_timestamp`, `_rescued_data` (every volume format but yaml; for fixed width, the slices that did not cast and any text past the last column), `_dq_failed_rules`, `_dq_result` (files); `_batch_id`, and `_is_deleted` when the spec sets `delete_when`, are added when the row is staged | Every source row |
 | bronze | The same lineage columns, without `_dq_failed_rules` and `_dq_result` | Rows that passed, except every row of a file a `fail` rule blocked; with Auto CDC, the latest row per key by the watermark |
 | quarantine | The same lineage columns and `failed_rules`; a sequence value that does not convert is NULL and kept as text in `_rescued_data` | Rows that broke a `quarantine` or `fail` rule |
 
@@ -373,7 +388,7 @@ When tags are applied, a tag with no value is not set, and one the spec no longe
 erDiagram
   event_log ||--o{ load_ledger : "event hook, once per update (hourly catch-up if cut off)"
   load_ledger ||--o{ ledger_detail : "update_id, dataflow"
-  load_ledger ||--o| v_loads : "latest per job, layer, update, dataflow"
+  load_ledger ||--o| v_ledger : "latest per job, layer, update, dataflow"
   pipeline_updates ||--o{ load_ledger : "pipeline_id = update_pipeline_uuid, update_id"
   load_ledger {
     string layer
@@ -441,11 +456,11 @@ erDiagram
   }
 ```
 
-These three list every column of the DDL. `load_ledger.load_kind` is `regular`, `backfill`, or `catchup` (a row the hourly catch-up replayed); `ledger_detail.status` is `PROCESSED`, `WARNING`, or `FAILED` and `detail_kind` is `file` or `input`; `flow_checkpoint.status` is `SUCCEEDED`, `FAILED`, or `STARTED`. Each is an enforced `CHECK`. Archive tables are not shown: after ~90 days, load & recon (`load_ledger`, `ledger_detail`) and job/run tracking (`job_runs`, `job_task_runs`, `pipeline_updates`) move to matching `*_archive` tables, which add `archived_at` and `archive_quarter` (`PARTITIONED BY archive_quarter`). No view reads the archives: `v_loads`, `v_ledger_detail`, and `v_job_runs` read the hot tables only, so query a `*_archive` table directly for older rows.
+These three list every column of the DDL. `load_ledger.load_kind` is `regular`, `backfill`, or `catchup` (a row the hourly catch-up replayed); `ledger_detail.status` is `PROCESSED`, `WARNING`, or `FAILED` and `detail_kind` is `file` or `input`; `flow_checkpoint.status` is `SUCCEEDED`, `FAILED`, or `STARTED`. Each is an enforced `CHECK`. Archive tables are not shown: after ~90 days, load & recon (`load_ledger`, `ledger_detail`) and job/run tracking (`job_runs`, `job_task_runs`, `pipeline_updates`) move to matching `*_archive` tables, which add `archived_at` and `archive_quarter` (`PARTITIONED BY archive_quarter`). No view reads the archives: `v_ledger`, `v_ledger_detail`, and `v_job_runs` read the hot tables only, so query a `*_archive` table directly for older rows.
 
-`job_name` comes from the event log's table name, `<job>_event_log`. `update_pipeline_uuid` is the Databricks pipeline id, which joins to `pipeline_updates.pipeline_id` with `update_id` (a backfill has no pipeline update, and carries its table's pipeline id so `v_loads` can name it). `dataflow` is the spec's `pipeline_id`, which joins to the registry. Rule counts land on the ledger from staged `flow_progress` when present.
+`job_name` comes from the event log's table name, `<job>_event_log`. `update_pipeline_uuid` is the Databricks pipeline id, which joins to `pipeline_updates.pipeline_id` with `update_id` (a backfill has no pipeline update, and carries its table's pipeline id so `v_ledger` can name it). `dataflow` is the spec's `pipeline_id`, which joins to the registry. Rule counts land on the ledger from staged `flow_progress` when present.
 
-**Per-load counts.** `v_loads` (or `load_ledger`) is the sole recon SoR for bronze, silver, gold, and product. The pipeline's event hook writes one row per registered dataflow per update; a table with no progress, or one that failed to register, is `FAILED` with the error, so partial delivery failures stay visible. Never MERGE. Filter on `layer` for one medallion layer (`WHERE layer = 'bronze'` for bronze only). `v_loads` reads the ~90-day hot `load_ledger`; older rows are in `load_ledger_archive`. `v_load_failures` joins loads to job/task `failure_reason` for repair.
+**Per-load counts.** `v_ledger` (or `load_ledger`) is the sole recon SoR for bronze, silver, gold, and product. The pipeline's event hook writes one row per registered dataflow per update; a table with no progress, or one that failed to register, is `FAILED` with the error, so partial delivery failures stay visible. Never MERGE. Filter on `layer` for one medallion layer (`WHERE layer = 'bronze'` for bronze only). `v_ledger` reads the ~90-day hot `load_ledger`; older rows are in `load_ledger_archive`. `v_load_failures` joins loads to job/task `failure_reason` for repair.
 
 **What the counts mean.** For an append load, `rows_read ≈ rows_inserted + rows_quarantined + rows_dropped` (`rows_dropped` is what that identity leaves, from the table's flows; it holds the rows a `drop` rule removed and the good rows of a blocked file); the hook logs a warning when the identity does not hold. `rows_inserted` / `rows_updated` / `rows_deleted` are what the target flow changed. A load that failed or read nothing has every count 0, never NULL. `files_read` counts the files of the run and `files_failed` those recorded `FAILED`.
 
@@ -493,11 +508,11 @@ flowchart TD
   job_task_runs --> v_job_task_runs
   pipeline_updates --> v_pipeline_updates
   v_workflows --> v_pipeline_updates
-  load_ledger --> v_loads
-  v_pipelines --> v_loads
-  v_dataflows --> v_loads
-  pipeline_updates --> v_loads
-  v_loads --> v_load_failures
+  load_ledger --> v_ledger
+  v_pipelines --> v_ledger
+  v_dataflows --> v_ledger
+  pipeline_updates --> v_ledger
+  v_ledger --> v_load_failures
   v_job_runs --> v_load_failures
   v_job_task_runs --> v_load_failures
   v_job_runs --> v_job_costs
@@ -508,7 +523,7 @@ flowchart TD
   system_tables --> v_observed_lineage
 ```
 
-`framework_meta.sql` creates every view except three; `system_views.sql` creates `v_job_costs`, `v_pipeline_costs`, and `v_observed_lineage`, in their own job because they need system table grants. That job runs them only when the target sets `system_views` to `true`. The views read fields from `config` with `config:path`. `v_job_status` is each workflow and its latest run from `v_job_runs` (recorded hourly by `framework_runs`). `v_ownership_refusals` lists every definition `registry_sync` refused. `v_loads` keeps the latest `load_ledger` row per job, layer, update, and dataflow (a repeated write may append again), with `rows_dropped`, `files_read`, and `files_failed` shown as 0 when empty, plus `duration_seconds`, the owner, the quarantine table, and `pipeline_name`. `v_loads`, `v_ledger_detail`, and `v_job_runs` read the hot tables only; `v_load_failures` surfaces what failed and why, including the dropped and file counts. `v_rule_history` folds the rules stored in each pipeline version into one row per stretch of versions that kept a rule unchanged, with `valid_from`, `valid_to`, `is_current`, and `is_active` (current and enabled). `v_rules` is each rule's latest state; its `enabled` is true only for a rule that runs now, and a rule removed from the spec stays with `enabled = false`. `v_flow_checkpoint` is the latest `SUCCEEDED` mark per reader and source. Frozen schema: [META_MODEL_REVIEW.md](META_MODEL_REVIEW.md).
+`framework_meta.sql` creates every view except three; `system_views.sql` creates `v_job_costs`, `v_pipeline_costs`, and `v_observed_lineage`, in their own job because they need system table grants. That job runs them only when the target sets `system_views` to `true`. The views read fields from `config` with `config:path`. `v_job_status` is each workflow and its latest run from `v_job_runs` (recorded hourly by `framework_runs`). `v_ownership_refusals` lists every definition `registry_sync` refused. `v_ledger` keeps the latest `load_ledger` row per job, layer, update, and dataflow (a repeated write may append again), with `rows_dropped`, `files_read`, and `files_failed` shown as 0 when empty, plus `duration_seconds`, the owner, the quarantine table, and `pipeline_name`. `v_ledger`, `v_ledger_detail`, and `v_job_runs` read the hot tables only; `v_load_failures` surfaces what failed and why, including the dropped and file counts. `v_rule_history` folds the rules stored in each pipeline version into one row per stretch of versions that kept a rule unchanged, with `valid_from`, `valid_to`, `is_current`, and `is_active` (current and enabled). `v_rules` is each rule's latest state; its `enabled` is true only for a rule that runs now, and a rule removed from the spec stays with `enabled = false`. `v_flow_checkpoint` is the latest `SUCCEEDED` mark per reader and source. Frozen schema: [META_MODEL_REVIEW.md](META_MODEL_REVIEW.md).
 
 `v_asset_registry_history` reads the SCD columns from `asset_registry`; it does not window. Filter `owner`, the first clustering key, to read less. `asset_registry_current` is keyed by `object_kind` and `full_name`: a pipeline or table has one current row. `v_source_systems` and `v_schemas` list the current source systems and the schemas they use, with their tags. `v_metadata_drift` covers schema, table, and column tags and column comments, with `securable` saying which. It returns no rows while tags are parked (its `drift_enabled` is `false`).
 
@@ -518,9 +533,9 @@ How the views join their sources:
 | --- | --- |
 | `v_job_runs`, `v_job_task_runs` | `job_runs.job_name` (the job's `lakeflow_framework_workflow` tag) = `v_workflows.job_name` |
 | `v_pipeline_updates` | `pipeline_updates.job_name` (the event log's name) = `v_workflows.job_name` |
-| `v_loads` | hot `load_ledger`, latest per `job_name`, `layer`, `update_id`, `dataflow`; `dataflow` = `v_pipelines.pipeline` and `v_dataflows.dataflow`; `pipeline_name` from `pipeline_updates` by `update_id` (and `update_pipeline_uuid`), else the latest name by pipeline id, else by job |
+| `v_ledger` | hot `load_ledger`, latest per `job_name`, `layer`, `update_id`, `dataflow`; `dataflow` = `v_pipelines.pipeline` and `v_dataflows.dataflow`; `pipeline_name` from `pipeline_updates` by `update_id` (and `update_pipeline_uuid`), else the latest name by pipeline id, else by job |
 | `v_ledger_detail` | hot `ledger_detail`, latest per `job_name`, `layer`, `update_id`, `dataflow`, `detail_kind`, `src_file_path`, `src_object` |
-| `v_load_failures` | `v_loads` + `v_job_runs` (by `job_run_id`, else the run whose time covers the load) + the `refresh_pipeline` task of `v_job_task_runs`, where the load is `FAILED` or `CANCELED`, has a `failure_reason`, or the job run `FAILED` |
+| `v_load_failures` | `v_ledger` + `v_job_runs` (by `job_run_id`, else the run whose time covers the load) + the `refresh_pipeline` task of `v_job_task_runs`, where the load is `FAILED` or `CANCELED`, has a `failure_reason`, or the job run `FAILED` |
 | `v_rule_history`, `v_rules` | `config_json:rules` of each `pipeline` version in `v_asset_registry_history` |
 | `v_job_costs` | `system.billing.usage` `usage_metadata.job_id` and `job_run_id` = `job_runs.job_id` and `run_id` |
 | `v_pipeline_costs` | `usage_metadata.dlt_pipeline_id` and `dlt_update_id` = `pipeline_updates.pipeline_id` and `update_id` |

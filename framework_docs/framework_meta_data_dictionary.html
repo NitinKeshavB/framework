@@ -176,14 +176,14 @@
       },
       {
         kind: "table", name: "ledger_detail",
-        writtenBy: "the same writers as load_ledger", grain: "One file or curated input in one load",
-        purpose: "Which files or upstream inputs were processed, warned, or blocked in that load — drill from a failed load. status is PROCESSED, WARNING, or FAILED; detail_kind is file or input.",
-        columns: ["update_id", "dataflow", "recorded_at", "detail_kind", "status", "load_date", "job_name", "layer", "load_kind", "target_table", "src_object", "src_file_path", "src_file_name", "rows_read", "rows_inserted", "rows_quarantined", "rows_dropped", "failed_rules", "blocking_rules", "error_message"]
+        writtenBy: "the same writers as load_ledger, plus the unpack_zips and reconcile_zips job tasks", grain: "One file or curated input in one load",
+        purpose: "Which files or upstream inputs were processed, warned, or blocked in that load — drill from a failed load. status is PROCESSED, WARNING, or FAILED; detail_kind is file or input. Zipped deliveries add rows under an update_id starting zip-: one per zip (error_message starting archive:) and a recon row per extracted file, which keeps the pipeline's update_id and fills the recon_* columns (control count and sum beside what was read).",
+        columns: ["update_id", "dataflow", "recorded_at", "detail_kind", "status", "load_date", "job_name", "layer", "load_kind", "target_table", "src_object", "src_file_path", "src_file_name", "rows_read", "rows_inserted", "rows_quarantined", "rows_dropped", "failed_rules", "blocking_rules", "error_message", "recon_where", "recon_source", "recon_count", "recon_sum", "recon_actual_count", "recon_actual_sum"]
       },
       {
         kind: "table", name: "load_ledger_archive",
         writtenBy: "framework_optimize · archive_hot", grain: "Same as load_ledger after move",
-        purpose: "Older load history kept for audit after ~90 days. No view reads it: v_loads is hot only, so query this table for older loads.",
+        purpose: "Older load history kept for audit after ~90 days. No view reads it: v_ledger is hot only, so query this table for older loads.",
         columns: ["(same as load_ledger)", "archived_at", "archive_quarter"]
       },
       {
@@ -373,7 +373,7 @@
         columns: ["job_name", "owner", "pipeline_id", "update_id", "status", "duration_seconds"]
       },
       {
-        kind: "view", name: "v_loads",
+        kind: "view", name: "v_ledger",
         writtenBy: "framework_meta.sql", grain: "Latest ledger row per job, layer, update, dataflow (hot load_ledger only)",
         purpose: "Latest outcome per table load for dashboards — “what failed last night?” Adds the owner, the quarantine table, the duration, and the pipeline's deployed name. Older loads are in load_ledger_archive.",
         columns: ["layer", "job_name", "started_at", "update_id", "dataflow", "load_kind", "target_status", "load_date", "ended_at", "recorded_at", "batch_id", "job_run_id", "update_pipeline_uuid", "source_kind", "run_as", "target_table", "rows_read", "rows_inserted", "rows_updated", "rows_deleted", "rows_quarantined", "rows_dropped", "files_read", "files_failed", "failure_reason", "duration_seconds", "owner_kind", "owner", "quarantine_table", "pipeline_name"]
@@ -381,8 +381,8 @@
       {
         kind: "view", name: "v_ledger_detail",
         writtenBy: "framework_meta.sql", grain: "Latest child file/input row (hot ledger_detail only)",
-        purpose: "Latest file/input outcomes — open from a failed load to see which file blocked.",
-        columns: ["job_name", "layer", "update_id", "dataflow", "detail_kind", "src_object", "src_file_path", "status", "rows_read", "rows_inserted", "rows_quarantined", "rows_dropped", "load_kind", "recorded_at"]
+        purpose: "Latest file/input outcomes — open from a failed load to see which file blocked. For a zipped file the recon row replaces the hook's row, so counts and recon_* sit together; filter error_message LIKE 'archive:%' for one row per zip.",
+        columns: ["job_name", "layer", "update_id", "dataflow", "detail_kind", "src_object", "src_file_path", "status", "rows_read", "rows_inserted", "rows_quarantined", "rows_dropped", "error_message", "recon_where", "recon_source", "recon_count", "recon_sum", "recon_actual_count", "recon_actual_sum", "load_kind", "recorded_at"]
       },
       {
         kind: "view", name: "v_load_failures",

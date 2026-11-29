@@ -539,7 +539,14 @@ def test_ddl_clusters_both_tables_and_names_the_catalog():
     creates = [s for s in statements if s.upper().startswith("CREATE TABLE")]
     assert creates and not any(" CHECK (" in s for s in creates)
     alters = [s for s in statements if s.upper().startswith("ALTER")]
-    assert alters and all(" CONSTRAINT " in s for s in alters)
+    assert alters and all(" CONSTRAINT " in s or " ADD COLUMN " in s for s in alters)
+    # a column added to a table made earlier; the DDL task skips one that is already there
+    added_columns = [s for s in alters if " ADD COLUMN " in s]
+    assert {s.split()[2].rsplit(".", 1)[1] for s in added_columns} == {
+        "ledger_detail",
+        "ledger_detail_archive",
+    }
+    assert all(" AFTER " in s for s in added_columns)
     added = {s.split(" ADD CONSTRAINT ")[1].split()[0] for s in alters if " ADD CONSTRAINT " in s}
     dropped = {s.split(" IF EXISTS ")[1] for s in alters if " DROP CONSTRAINT IF EXISTS " in s}
     assert added == dropped
@@ -602,8 +609,12 @@ def test_ddl_clusters_both_tables_and_names_the_catalog():
     assert "valid_to" in text
     assert "is_current" in text
     # CREATE tables/views, idempotent INSERT seeds for enum refs, ALTER for CHECK constraints.
+    # The one DROP takes away a renamed view, never a table.
     kinds = {statement.split()[0].upper() for statement in statements}
-    assert kinds <= {"CREATE", "INSERT", "ALTER"}
+    assert kinds <= {"CREATE", "INSERT", "ALTER", "DROP"}
+    drops = [s for s in statements if s.upper().startswith("DROP")]
+    assert drops == ["DROP VIEW IF EXISTS framework_dev.framework_meta.v_loads"]
+    assert "VIEW framework_dev.framework_meta.v_ledger AS" in text
     assert "ref_metric_name" not in text
     assert _column_list(text, "asset_registry") == [*OBJECT_COLUMNS, "config", *SCD_COLUMNS]
     assert _column_list(text, "ownership_refusals") == list(LEDGER_COLUMNS)

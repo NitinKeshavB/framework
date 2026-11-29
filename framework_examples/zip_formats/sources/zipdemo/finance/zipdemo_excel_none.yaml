@@ -1,0 +1,32 @@
+# excel files in a zip; recon: no recon record: the rows loaded are the recon.
+pipeline_id: zipdemo_excel_none
+domain: finance
+data_domain: zip_examples
+team: finance_squad
+technical_owner: zipdemo.owner@jll.com
+layer: bronze
+job_name: zipdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: excel_none/
+  format: excel
+  header_rows: 1
+  data_address: "'Sheet1'!A1"
+  schema_evolution: rescue
+  zip:
+    glob: "EXCEL_NONE_*.zip"
+    members: "excel_*.xlsx"
+    control:
+      where: none
+
+raw_to_bronze:
+  bronze: {schema: zipdemo_bronze, table: excel_none}
+  columns:
+    - {name: record_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: zipdemo_quarantine}

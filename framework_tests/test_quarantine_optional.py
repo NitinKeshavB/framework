@@ -116,7 +116,13 @@ def test_schema_evolution_is_refused_for_a_value_it_does_not_know_or_a_format_wi
     with pytest.raises(ConfigValidationError, match="schema_evolution must be one of"):
         bare_config(tmp_path, "  raw_path: things/\n  format: csv\n  schema_evolution: guess\n")
     with pytest.raises(ConfigValidationError, match="schema_evolution applies to"):
-        bare_config(tmp_path, "  raw_path: things/\n  format: parquet\n  schema_evolution: fail\n")
+        bare_config(tmp_path, "  raw_path: things/\n  format: yaml\n  schema_evolution: fail\n")
+    with pytest.raises(ConfigValidationError, match="cannot name a fixed-width column"):
+        bare_config(
+            tmp_path,
+            "  raw_path: things/\n  format: fixed_width\n  schema_evolution: add_new_columns\n"
+            "  fixed_columns:\n    - {name: a, start: 1, length: 2}\n",
+        )
 
 
 def test_a_table_whose_only_added_check_warns_needs_no_file_dataset(tmp_path: Path) -> None:
@@ -330,7 +336,7 @@ def test_the_row_hash_covers_every_column_the_source_gave_so_a_new_column_is_par
     assert ROW_HASH_EXPR == "sha2(to_json(struct(*)), 256) AS _src_row_hash"
     source = inspect.getsource(backfill._load)
     # a reload folds the columns the table lacks into _rescued_data before the hash is taken
-    assert source.index("fold_into_rescued(") < source.index("file_columns(")
+    assert source.index("fold_into_rescued(") < source.index("read_columns(")
 
 
 def test_a_column_added_to_the_table_is_named_with_its_type_on_the_runs_files() -> None:

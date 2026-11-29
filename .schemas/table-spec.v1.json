@@ -78,7 +78,35 @@
         "multiline": { "type": "boolean" },
         "file_events": { "type": "boolean" },
         "expect_file": { "type": "boolean" },
-        "schema_evolution": { "type": "string", "enum": ["rescue", "add_new_columns", "fail", "none"], "description": "What happens when a file has a column the table does not have. rescue (the default) keeps its values in _rescued_data and loads the row. add_new_columns makes it a column. fail stops the update. none ignores it. For csv, delimited and json." },
+        "schema_evolution": { "type": "string", "enum": ["rescue", "add_new_columns", "fail", "none"], "description": "What happens when a file has a column the table does not have. rescue (the default) keeps its values in _rescued_data and loads the row. add_new_columns makes it a column. fail stops the update. none ignores it. Every volume format but yaml; fixed_width refuses add_new_columns." },
+        "zip": {
+          "type": "object",
+          "description": "The table's files arrive inside zips in <volume>/<folder>/. The job extracts them into <raw_path>/<grain>/ before the pipeline and reconciles them after. Append loads only; do not set path_glob.",
+          "additionalProperties": false,
+          "required": ["glob", "members", "control"],
+          "properties": {
+            "glob": { "type": "string", "pattern": "\\.[zZ][iI][pP]$", "description": "The zips' file names, e.g. ABS_*.zip." },
+            "members": { "type": "string", "description": "This table's files in a zip, e.g. ABS_{token}.dat. {token} pairs a file with its control file." },
+            "folder": { "type": "string", "default": "inbound", "description": "Folder of the volume the zips land in. Must not start with _ or hold the files the table reads." },
+            "on_fail": { "type": "string", "enum": ["continue", "block_zip"], "default": "continue", "description": "block_zip takes every file of a zip with any failed file out of bronze and quarantine." },
+            "control": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["where"],
+              "properties": {
+                "where": { "type": "string", "enum": ["file", "inline", "none"], "description": "file: a control file in the zip. inline: the first or last line of the data file (line formats only). none: the rows loaded are the recon." },
+                "file": { "type": "string", "description": "where file: the control file's name, e.g. ABS_{token}.ctl." },
+                "file_column": { "type": "string", "description": "where file: the control column holding each data file's name, for one control file with a row per file." },
+                "line": { "type": "string", "enum": ["first", "last"], "description": "where inline: which line is the recon record. It is left out of the file loaded." },
+                "count": { "type": ["string", "integer"], "description": "The row count: a control header name, or a field number from 1 of an inline line." },
+                "sum": { "type": ["string", "integer"], "description": "The total to check, as count. Needs sum_column." },
+                "sum_column": { "type": "string", "description": "The declared bronze column summed for sum." },
+                "delimiter": { "type": "string", "description": "Separator of the control record. Defaults to the table's delimiter." },
+                "next_run": { "type": "string", "enum": ["proceed", "hold"], "default": "proceed", "description": "hold: while a zip's latest row is FAILED, take no other zip for this table." }
+              }
+            }
+          }
+        },
         "max_files_per_trigger": { "type": "integer", "minimum": 1 },
         "catalog": { "type": "string" },
         "table": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*$" },

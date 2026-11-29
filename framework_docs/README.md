@@ -109,7 +109,9 @@ quarantine: { schema: billing_quarantine}
 
 `source` also takes `path_glob`, `max_files_per_trigger` (default 1000), `multiline` (JSON only; default false), `header_rows` and `data_address` (Excel, both required), `external_location`, `file_events` (default false; set it only once file events are enabled on the volume's external location), and `expect_file` (every run must bring a file with rows; none, or an empty one, is recorded `FAILED` in the ledger while the job still succeeds. Default: true in a scheduled delivery, false in one fired by a file arriving).
 
-`source.schema_evolution` says what happens when a file brings a column the table does not have. It applies to `csv`, `delimited` and `json`; another format refuses any value but `rescue`.
+`source.zip` says the table's files arrive inside zips: `glob` (the zips), `members` (this table's files in a zip), `folder` (default `inbound`), `on_fail` (`continue` or `block_zip`), and `control` (`where: file`, `inline`, or `none`, with `count`, `sum`, `sum_column`, `next_run`). A zip table is an append load without `dedup` and sets no `path_glob`. See [Zipped deliveries](END_TO_END.md#zipped-deliveries).
+
+`source.schema_evolution` says what happens when a file brings a column the table does not have. It applies to every volume format: `csv`, `delimited`, `text`, `json`, `parquet`, `avro`, `excel`, and `fixed_width` (which refuses `add_new_columns`, because a fixed-width column needs a position). `yaml` takes none.
 
 | Value | A new column in a file |
 | --- | --- |

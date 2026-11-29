@@ -1,0 +1,15 @@
+source_system: zipdemo
+domain: finance
+owner: zipdemo.owner@jll.com
+kind: sftp_files
+
+# Zips land in <volume>/inbound/. The job extracts each one into <raw_path>/<grain>/ first.
+raw_volume:
+  schema: zipdemo_raw
+  volume: landing
+
+# Runs once a day, so every table's grain folder is yyyymmdd. A schedule that runs more than once
+# a day, or trigger: file_arrival, gives yyyymmddhhmi; once a month gives yyyymm.
+deliveries:
+  daily:
+    schedule: "0 0 6 * * ?"

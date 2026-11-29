@@ -256,9 +256,30 @@ def _job_resource(system: SourceSystem, delivery: str, tables: list[SourceTable]
                 },
             }
         )
+    # A table whose files arrive zipped has them extracted first. A zip that fails is recorded and
+    # moved aside; when no zip could be taken the task fails and the pipeline does not run.
+    zipped = [config.pipeline_id for config in configs if config.zip is not None]
+    if zipped:
+        _check_zip_members([config for config in configs if config.zip is not None])
+        tasks.append(
+            {
+                "task_key": "unpack_zips",
+                "environment_key": "framework_env",
+                "spark_python_task": {
+                    "python_file": "../../src/unpack_zips.py",
+                    "parameters": [
+                        "--catalog",
+                        "${var.catalog}",
+                        "--run-id",
+                        "{{job.run_id}}",
+                        *zipped,
+                    ],
+                },
+            }
+        )
     refresh: dict[str, Any] = {"task_key": "refresh_pipeline"}
     if tasks:
-        refresh["depends_on"] = [{"task_key": "batch_load"}]
+        refresh["depends_on"] = [{"task_key": task["task_key"]} for task in tasks]
     refresh["pipeline_task"] = {"pipeline_id": f"${{resources.pipelines.{name}_pipeline.id}}"}
     tasks.append(refresh)
     # No recording task follows for load counts. The pipeline records its own load counts, status,
@@ -317,6 +338,28 @@ def _job_resource(system: SourceSystem, delivery: str, tables: list[SourceTable]
                 },
             }
         )
+    # Each zipped file's recon is checked against what the pipeline read, after a blocked file is
+    # parked. It runs whatever came before, so a zip the unpack failed still fails the job.
+    if zipped:
+        after = ["refresh_pipeline", "unpack_zips"] + (["park_failed_files"] if blocking else [])
+        tasks.append(
+            {
+                "task_key": "reconcile_zips",
+                "depends_on": [{"task_key": key} for key in after],
+                "run_if": "ALL_DONE",
+                "environment_key": "framework_env",
+                "spark_python_task": {
+                    "python_file": "../../src/reconcile_zips.py",
+                    "parameters": [
+                        "--catalog",
+                        "${var.catalog}",
+                        "--run-id",
+                        "{{job.run_id}}",
+                        *zipped,
+                    ],
+                },
+            }
+        )
 
     # Deployed names carry a dev or prod prefix, so the run views join system tables on this tag.
     job: dict[str, Any] = {"name": name, "tags": job_tags(system, delivery, configs)}
@@ -329,10 +372,16 @@ def _job_resource(system: SourceSystem, delivery: str, tables: list[SourceTable]
     elif system.kind in FILE_KINDS:
         # Validation guarantees the delivery's tables read one volume.
         schema, volume = _volume_of(configs[0])
-        job["trigger"] = {"file_arrival": {"url": f"/Volumes/${{var.catalog}}/{schema}/{volume}/"}}
+        url = f"/Volumes/${{var.catalog}}/{schema}/{volume}/"
+        # The files a job extracts land in the volume too; watching only the zips' folder keeps
+        # them from starting the job again.
+        folders = {config.zip.folder if config.zip else None for config in configs}
+        if len(folders) == 1 and None not in folders:
+            url += f"{folders.pop()}/"
+        job["trigger"] = {"file_arrival": {"url": url}}
     else:
         job["trigger"] = {"file_arrival": {"url": detail["path"]}}
-    if batch_paths or undeclared or blocking:
+    if batch_paths or undeclared or blocking or zipped:
         job["environments"] = [
             {
                 "environment_key": "framework_env",
@@ -344,6 +393,41 @@ def _job_resource(system: SourceSystem, delivery: str, tables: list[SourceTable]
     if system.run_as:
         job["run_as"] = {"service_principal_name": system.run_as}
     return {"resources": {"jobs": {name: job}}}
+
+
+def _check_zip_members(configs: list[PipelineConfig]) -> None:
+    """Two tables of a delivery that take files from one zip must not both take the same file."""
+
+    for index, first in enumerate(configs):
+        for second in configs[index + 1 :]:
+            if first.zip.folder != second.zip.folder or not _globs_meet(
+                first.zip.glob, second.zip.glob
+            ):
+                continue
+            if _globs_meet(first.zip.members, second.zip.members):
+                raise ValueError(
+                    f"{first.pipeline_id} and {second.pipeline_id} read the same zips and their "
+                    f"zip.members ({first.zip.members}, {second.zip.members}) can match one file; "
+                    "give each table a pattern only its files match"
+                )
+
+
+def _globs_meet(first: str, second: str) -> bool:
+    """Whether two name patterns can match one name, judged on the literal parts each has."""
+
+    import fnmatch
+
+    from lakeflow_framework.config import TOKEN
+
+    def names(glob: str) -> set[str]:
+        return {glob.replace("*", fill).replace("?", "x") for fill in ("", "x")}
+
+    first, second = first.replace(TOKEN, "*"), second.replace(TOKEN, "*")
+    return (
+        first == second
+        or any(fnmatch.fnmatchcase(name, second) for name in names(first))
+        or any(fnmatch.fnmatchcase(name, first) for name in names(second))
+    )
 
 
 def job_tags(system: SourceSystem, delivery: str, configs: list[PipelineConfig]) -> dict[str, str]:

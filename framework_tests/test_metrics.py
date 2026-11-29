@@ -75,7 +75,7 @@ def test_ops_bundle_wires_ddl_system_views_runs_and_archive():
     optimize = {task["task_key"] for task in jobs["framework_optimize"]["tasks"]}
     assert optimize == {"optimize", "archive_hot"}
     ddl = "\n".join(ddl_statements("framework_dev"))
-    assert "v_loads" in ddl
+    assert "v_ledger" in ddl
     assert "v_load_failures" in ddl
     assert "ownership_refusals" in ddl
     assert "load_ledger_archive" in ddl

@@ -592,7 +592,9 @@ def test_a_table_that_stops_on_drift_gets_the_park_task(tmp_path) -> None:
     config = _config(tmp_path, FILE_SOURCE, "a.yaml", _volume_spec())
     assert not stops_on_drift(config)
     assert stops_on_drift(replace(config, schema_evolution="fail"))
-    assert not stops_on_drift(replace(config, schema_evolution="fail", file_format="parquet"))
+    assert stops_on_drift(replace(config, schema_evolution="fail", file_format="parquet"))
+    # a fixed-width line is cut by the framework: extra text blocks its file with a fail rule
+    assert not stops_on_drift(replace(config, schema_evolution="fail", file_format="fixed_width"))
 
 
 def test_the_recorder_gives_the_drift_reason_and_the_file_row_for_a_run_stopped_by_new_columns() -> (

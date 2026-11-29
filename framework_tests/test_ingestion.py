@@ -166,6 +166,70 @@ def test_a_job_with_no_fail_rule_has_no_parking_task(bundle: Path) -> None:
     assert "park_failed_files" not in {task["task_key"] for task in _job(bundle)["tasks"]}
 
 
+ZIPPED = (
+    '  zip:\n    glob: "receipts_*.zip"\n    members: "{members}"\n    control: {{where: none}}\n'
+)
+
+
+def _zip_table(bundle: Path, name: str, members: str = "rcpt_*.csv") -> Path:
+    path = _add_table(
+        bundle,
+        name,
+        "collections",
+        **{f"raw_path: {name}/": f"raw_path: {name}/\n" + ZIPPED.format(members=members)},
+    )
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text[: text.index("  dedup: true")] + text[text.index("  columns:") :], encoding="utf-8"
+    )
+    return path
+
+
+def test_a_zipped_table_is_unpacked_before_the_pipeline_and_reconciled_after(bundle: Path) -> None:
+    _zip_table(bundle, "receipts")
+    generate(bundle)
+    job = _job(bundle)
+    tasks = {task["task_key"]: task for task in job["tasks"]}
+    assert list(tasks) == ["unpack_zips", "refresh_pipeline", "reconcile_zips"]
+    assert tasks["refresh_pipeline"]["depends_on"] == [{"task_key": "unpack_zips"}]
+    assert tasks["unpack_zips"]["spark_python_task"]["parameters"] == [
+        "--catalog",
+        "${var.catalog}",
+        "--run-id",
+        "{{job.run_id}}",
+        "billing_receipts",
+    ]
+    recon = tasks["reconcile_zips"]
+    assert recon["run_if"] == "ALL_DONE"
+    assert recon["depends_on"] == [{"task_key": "refresh_pipeline"}, {"task_key": "unpack_zips"}]
+    assert recon["spark_python_task"]["python_file"] == "../../src/reconcile_zips.py"
+    assert [env["environment_key"] for env in job["environments"]] == ["framework_env"]
+    # another table still reads files as they land, so the whole volume is watched
+    assert job["trigger"]["file_arrival"]["url"].endswith("/landing/")
+
+
+def test_a_delivery_of_only_zips_watches_only_the_zip_folder(bundle: Path) -> None:
+    _zip_table(bundle, "receipts")
+    (bundle / "sources" / "billing" / "billing" / "billing_invoices.yaml").unlink()
+    generate(bundle)
+    assert _job(bundle)["trigger"]["file_arrival"]["url"].endswith("/landing/inbound/")
+
+
+def test_two_tables_cannot_take_the_same_file_from_one_zip(bundle: Path) -> None:
+    _zip_table(bundle, "receipts")
+    _zip_table(bundle, "refunds", members="rcpt_2*.csv")
+    with pytest.raises(ValueError, match="can match one file"):
+        generate(bundle)
+
+
+def test_two_tables_can_take_different_files_from_one_zip(bundle: Path) -> None:
+    _zip_table(bundle, "receipts")
+    _zip_table(bundle, "refunds", members="refund_*.csv")
+    generate(bundle)
+    (unpack,) = [t for t in _job(bundle)["tasks"] if t["task_key"] == "unpack_zips"]
+    assert unpack["spark_python_task"]["parameters"][4:] == ["billing_receipts", "billing_refunds"]
+
+
 def _job(bundle: Path, name: str = "billing_daily") -> dict:
     document = yaml.safe_load(
         (bundle / BUILD_DIR / "resources" / f"{name}.job.yml").read_text("utf-8")

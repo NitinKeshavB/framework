@@ -1,0 +1,38 @@
+# avro files in a zip; recon: one control file in the zip, with a row per data file (file_column).
+pipeline_id: zipdemo_avro_manifest
+domain: finance
+data_domain: zip_examples
+team: finance_squad
+technical_owner: zipdemo.owner@jll.com
+layer: bronze
+job_name: zipdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: avro_manifest/
+  format: avro
+  schema_evolution: rescue
+  zip:
+    glob: "AVRO_MANIFEST_*.zip"
+    members: "avro_*.avro"
+    on_fail: block_zip                    # one failed file takes the whole zip out
+    control:
+      where: file
+      file: "avro_manifest.ctl"
+      file_column: FILE_NAME              # ties each control row to its data file
+      count: RECCOUNT
+      sum: RECSUM
+      sum_column: amount
+      delimiter: "|"
+      next_run: hold                      # after a failure take no other zip until it is fixed
+
+raw_to_bronze:
+  bronze: {schema: zipdemo_bronze, table: avro_manifest}
+  columns:
+    - {name: record_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: zipdemo_quarantine}

@@ -1,0 +1,32 @@
+# text files in a zip; recon: a control file per data file, paired by {token}.
+pipeline_id: zipdemo_text_ctl
+domain: finance
+data_domain: zip_examples
+team: finance_squad
+technical_owner: zipdemo.owner@jll.com
+layer: bronze
+job_name: zipdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: text_ctl/
+  format: text
+  schema_evolution: rescue
+  zip:
+    glob: "TEXT_CTL_*.zip"
+    members: "text_{token}.txt"
+    control:
+      where: file
+      file: "text_{token}.ctl"         # same token as the data file
+      count: RECCOUNT                     # header names of the control file
+      delimiter: "|"
+
+raw_to_bronze:
+  bronze: {schema: zipdemo_bronze, table: text_ctl}
+  columns:
+    - {name: value, type: string}
+
+quarantine: {schema: zipdemo_quarantine}

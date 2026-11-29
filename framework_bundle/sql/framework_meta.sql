@@ -356,7 +356,13 @@ CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.ledger_detail (
   rows_dropped BIGINT,
   failed_rules STRING,
   blocking_rules STRING,
-  error_message STRING
+  error_message STRING,
+  recon_where STRING,
+  recon_source STRING,
+  recon_count BIGINT,
+  recon_sum DECIMAL(38,9),
+  recon_actual_count BIGINT,
+  recon_actual_sum DECIMAL(38,9)
 )
 CLUSTER BY (update_id, dataflow, recorded_at)
 TBLPROPERTIES (
@@ -367,6 +373,14 @@ ALTER TABLE ${catalog}.framework_meta.ledger_detail DROP CONSTRAINT IF EXISTS le
 ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD CONSTRAINT ledger_detail_status CHECK (status IN ('PROCESSED', 'WARNING', 'FAILED'));
 ALTER TABLE ${catalog}.framework_meta.ledger_detail DROP CONSTRAINT IF EXISTS ledger_detail_kind;
 ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD CONSTRAINT ledger_detail_kind CHECK (detail_kind IN ('file', 'input'));
+-- Recon of a zipped file: what its control record says (recon_count, recon_sum) and what the
+-- load found (recon_actual_*). A table made before these columns gets them here.
+ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_where STRING AFTER error_message;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_source STRING AFTER recon_where;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_count BIGINT AFTER recon_source;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_sum DECIMAL(38,9) AFTER recon_count;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_actual_count BIGINT AFTER recon_sum;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_actual_sum DECIMAL(38,9) AFTER recon_actual_count;
 
 CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.ledger_detail_archive (
   update_id STRING NOT NULL,
@@ -389,6 +403,12 @@ CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.ledger_detail_archive (
   failed_rules STRING,
   blocking_rules STRING,
   error_message STRING,
+  recon_where STRING,
+  recon_source STRING,
+  recon_count BIGINT,
+  recon_sum DECIMAL(38,9),
+  recon_actual_count BIGINT,
+  recon_actual_sum DECIMAL(38,9),
   archived_at TIMESTAMP NOT NULL,
   archive_quarter STRING NOT NULL
 )
@@ -397,6 +417,13 @@ TBLPROPERTIES (
   'delta.autoOptimize.optimizeWrite' = 'true',
   'delta.autoOptimize.autoCompact' = 'true'
 );
+-- In the same place as in ledger_detail, because the archive copy is SELECT h.*, archived_at.
+ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_where STRING AFTER error_message;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_source STRING AFTER recon_where;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_count BIGINT AFTER recon_source;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_sum DECIMAL(38,9) AFTER recon_count;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_actual_count BIGINT AFTER recon_sum;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_actual_sum DECIMAL(38,9) AFTER recon_actual_count;
 
 CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.job_runs_archive (
   job_name STRING NOT NULL,
@@ -1094,7 +1121,7 @@ JOIN ${catalog}.framework_meta.v_workflows workflow ON workflow.job_name = pu.jo
 -- is not a pipeline update (its update_id starts with backfill-), and a regular run has none until
 -- framework_runs records it, so those rows take the name of the table's pipeline instead: first by
 -- its id, then by the job. Each CTE has one row per key, so no load is repeated.
-CREATE OR REPLACE VIEW ${catalog}.framework_meta.v_loads AS
+CREATE OR REPLACE VIEW ${catalog}.framework_meta.v_ledger AS
 WITH latest AS (
   SELECT *
   FROM ${catalog}.framework_meta.load_ledger
@@ -1150,6 +1177,8 @@ LEFT JOIN ${catalog}.framework_meta.pipeline_updates pu
  AND (l.update_pipeline_uuid IS NULL OR pu.pipeline_id = l.update_pipeline_uuid)
 LEFT JOIN name_by_pipeline by_id ON by_id.pipeline_id = l.update_pipeline_uuid
 LEFT JOIN name_by_job by_job ON by_job.job_name = l.job_name;
+-- v_ledger was v_loads: a workspace deployed before the rename still has the old view.
+DROP VIEW IF EXISTS ${catalog}.framework_meta.v_loads;
 
 CREATE OR REPLACE VIEW ${catalog}.framework_meta.v_ledger_detail AS
 SELECT
@@ -1172,7 +1201,13 @@ SELECT
   rows_dropped,
   failed_rules,
   blocking_rules,
-  error_message
+  error_message,
+  recon_where,
+  recon_source,
+  recon_count,
+  recon_sum,
+  recon_actual_count,
+  recon_actual_sum
 FROM ${catalog}.framework_meta.ledger_detail
 QUALIFY row_number() OVER (
   PARTITION BY job_name, layer, update_id, dataflow, detail_kind,
@@ -1220,7 +1255,7 @@ SELECT
   t.task_key,
   t.status AS task_status,
   t.failure_reason AS task_failure_reason
-FROM ${catalog}.framework_meta.v_loads l
+FROM ${catalog}.framework_meta.v_ledger l
 LEFT JOIN ${catalog}.framework_meta.v_job_runs j
   ON j.job_name = l.job_name
  AND (
