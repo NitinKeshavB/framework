@@ -257,8 +257,38 @@ a `raw_path`, and `raw_path` must not be (or be inside) the zip `folder`.
 | `members` | **required** | data file pattern; `{token}` once | Always. Two tables may share a zip but must not match the same member |
 | `folder` | optional, `inbound` | a volume folder, not starting `_` | Zips land elsewhere |
 | `on_fail` | optional, `continue` | `continue` `block_zip` | `continue`: other members load. `block_zip`: one bad member takes the whole zip out |
-| `grain` | optional, `day` | `day` `minute` `month` | The date folder: `yyyymmdd`, `yyyymmddhhmi`, `yyyymm`. Match the delivery's schedule |
+| `grain` | optional; default is set from the delivery's schedule | `day` `minute` `month` | The date folder: `yyyymmdd`, `yyyymmddhhmi`, `yyyymm`. Set it only to override the schedule |
 | `control` | **required** | block below | Always |
+
+### Where to put the zips: the volume layout
+
+```
+/Volumes/<catalog>/<raw_schema>/<volume>/          the volume (source.yaml raw_volume)
+  inbound/                  YOU CREATE. Upload zips here (zip.folder, default "inbound")
+  <raw_path>/<grain>/       the job creates. Members: <zip name>__<member name>
+  _unpacked/<grain>/        the job creates. The zip after a good extract, plus <zip>.json (its recon)
+  _failed/<grain>/          the job creates. A zip that failed, or a file a fail rule or drift blocked
+  _backfilled/              the job creates. Files a backfill loaded before the pipeline did
+```
+
+- **Create once, before the first run:** the schema, the volume, and the `inbound/` folder. If
+  `inbound/` does not exist the unpack step finds no zip and does nothing, without an error. Every
+  other folder is created by the job. `<raw_path>` is the table's `raw_path`.
+- **`<grain>`** is the run's date in UTC: `yyyymmdd` (once a day), `yyyymmddhhmi` (more than once a
+  day or `file_arrival`), `yyyymm` (once a month). Set it with `zip.grain` or let the delivery's schedule choose.
+- **`inbound/` is flat: no date folders.** Only files directly in it are read; a subfolder is
+  ignored, so a zip in `inbound/20261101/` is never extracted. Put the date in the zip's name
+  (`CM_20261101.zip`, matched by `zip.glob`). The job adds the date folder itself, under `raw_path`,
+  `_unpacked` and `_failed`, from the run's clock, not from the name.
+- **Upload the whole zip before the job runs.** A zip still being copied is read as corrupt and
+  moved to `_failed`. Upload under a name starting with `.` or `_` (for example `.ABS_20261101.zip`)
+  and rename it when complete: those names are skipped.
+- **Name it to match `zip.glob`.** A zip no table's glob matches stays in `inbound/` untouched.
+- **Never put zips in `raw_path`** and never name `zip.folder` something starting with `_` or
+  holding the table's files; validation refuses it. Nothing reads `_unpacked`, `_failed` or `_backfilled`.
+- A zip is taken once. The same name arriving again is moved to `_failed/<grain>/` as
+  `already processed`. Reload it with a backfill (see BACKFILL_GUIDE.md).
+- Several tables may share one `inbound/` folder; each takes only the zips its `glob` matches.
 
 ### `control.where`: where the recon figure is
 
