@@ -1,0 +1,30 @@
+# parquet files; rules, on_fail drop: a failing row is kept nowhere and counted in rows_dropped.
+# schema_evolution: add_new_columns. A column the file has and the table does not:
+#   becomes a column (as text until declared), the file shows WARNING.
+pipeline_id: fmtdemo_parquet_rules_drop_addcols
+domain: finance
+data_domain: format_matrix
+team: finance_squad
+technical_owner: fmtdemo.owner@jll.com
+layer: bronze
+job_name: fmtdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: parquet_rules_drop_addcols/
+  format: parquet
+  path_glob: "*.parquet"
+  schema_evolution: add_new_columns
+
+raw_to_bronze:
+  bronze: {schema: fmtdemo_bronze, table: parquet_rules_drop_addcols}
+  columns:
+    - {name: record_id, type: "string"}
+    - {name: amount, type: "decimal(18,2)"}
+  rules:
+    - {name: record_id_present, expression: "record_id IS NOT NULL AND length(trim(record_id)) > 0"}
+    - {name: amount_not_negative, expression: "amount >= 0"}
+  on_fail: drop

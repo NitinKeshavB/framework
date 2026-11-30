@@ -1,0 +1,31 @@
+# text files; rules, on_fail fail: one bad row blocks its whole file; bad rows go to quarantine.
+# schema_evolution: rescue. A column the file has and the table does not:
+#   kept in _rescued_data, the row loads, the file shows WARNING.
+pipeline_id: fmtdemo_text_rules_fail_rescue
+domain: finance
+data_domain: format_matrix
+team: finance_squad
+technical_owner: fmtdemo.owner@jll.com
+layer: bronze
+job_name: fmtdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: text_rules_fail_rescue/
+  format: text
+  path_glob: "*.txt"
+  schema_evolution: rescue
+
+raw_to_bronze:
+  bronze: {schema: fmtdemo_bronze, table: text_rules_fail_rescue}
+  columns:
+    - {name: value, type: "string"}
+  rules:
+    - {name: value_present, expression: "value IS NOT NULL AND length(trim(value)) > 0"}
+    - {name: value_not_too_long, expression: "length(value) <= 200"}
+  on_fail: fail
+
+quarantine: {schema: fmtdemo_quarantine}

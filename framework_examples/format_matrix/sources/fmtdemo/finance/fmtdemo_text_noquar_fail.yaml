@@ -1,0 +1,25 @@
+# text files; no rules and no quarantine block: no quarantine table; a bad value loads with a warning.
+# schema_evolution: fail. A column the file has and the table does not:
+#   stops the file: FAILED 'schema drift', and it is moved to _failed.
+pipeline_id: fmtdemo_text_noquar_fail
+domain: finance
+data_domain: format_matrix
+team: finance_squad
+technical_owner: fmtdemo.owner@jll.com
+layer: bronze
+job_name: fmtdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: text_noquar_fail/
+  format: text
+  path_glob: "*.txt"
+  schema_evolution: fail
+
+raw_to_bronze:
+  bronze: {schema: fmtdemo_bronze, table: text_noquar_fail}
+  columns:
+    - {name: value, type: "string"}

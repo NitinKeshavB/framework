@@ -12,25 +12,25 @@ data:
   classification: internal
 
 source:
-  raw_path: fixed_width_manifest/
-  format: fixed_width
-  fixed_columns:
+  raw_path: fixed_width_manifest/           # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: fixed_width                       # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  fixed_columns:                            # REQUIRED for fixed_width. Each: name, start (from 1), length
     - {name: record_id, start: 1, length: 6}
     - {name: amount, start: 7, length: 10}
-  schema_evolution: rescue
-  zip:
-    glob: "FIXED_WIDTH_MANIFEST_*.zip"
-    members: "fixed_width_*.txt"
-    on_fail: block_zip                    # one failed file takes the whole zip out
-    control:
-      where: file
-      file: "fixed_width_manifest.ctl"
-      file_column: FILE_NAME              # ties each control row to its data file
-      count: RECCOUNT
-      sum: RECSUM
-      sum_column: amount
-      delimiter: "|"
-      next_run: hold                      # after a failure take no other zip until it is fixed
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "FIXED_WIDTH_MANIFEST_*.zip"      # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "fixed_width_*.txt"            # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    on_fail: block_zip                      # optional. continue (default) | block_zip. one failed file takes the whole zip out
+    control:                                # REQUIRED. where says how the recon is read
+      where: file                           # REQUIRED. file | inline | none
+      file: "fixed_width_manifest.ctl"      # REQUIRED if where=file; not allowed otherwise. {token} pairs it with its data file
+      file_column: FILE_NAME                # needed when one control file covers several data files (a row per file). ties each control row to its data file
+      count: RECCOUNT                       # REQUIRED if where=file or inline. Header name (file); field number or header (inline)
+      sum: RECSUM                           # optional; needs sum_column. Same form as count
+      sum_column: amount                    # needed with sum. Must be a column declared under raw_to_bronze.columns
+      delimiter: "|"                        # optional. Splits the control file or line. At most 3 characters
+      next_run: hold                        # optional. proceed (default) | hold. after a failure take no other zip until it is fixed
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: fixed_width_manifest}

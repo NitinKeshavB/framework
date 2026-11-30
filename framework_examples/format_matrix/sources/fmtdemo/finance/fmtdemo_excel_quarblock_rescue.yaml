@@ -1,0 +1,30 @@
+# excel files; a quarantine block and no rules: the table exists; only the framework's own checks use it.
+# schema_evolution: rescue. A column the file has and the table does not:
+#   kept in _rescued_data, the row loads, the file shows WARNING.
+pipeline_id: fmtdemo_excel_quarblock_rescue
+domain: finance
+data_domain: format_matrix
+team: finance_squad
+technical_owner: fmtdemo.owner@jll.com
+layer: bronze
+job_name: fmtdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: excel_quarblock_rescue/
+  format: excel
+  header_rows: 1
+  data_address: "'Sheet1'!A1"
+  path_glob: "*.xlsx"
+  schema_evolution: rescue
+
+raw_to_bronze:
+  bronze: {schema: fmtdemo_bronze, table: excel_quarblock_rescue}
+  columns:
+    - {name: record_id, type: "string"}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: fmtdemo_quarantine}

@@ -12,16 +12,16 @@ data:
   classification: internal
 
 source:
-  raw_path: text_last/
-  format: text
-  schema_evolution: rescue
-  zip:
-    glob: "TEXT_LAST_*.zip"
-    members: "text_*.txt"
-    control:
-      where: inline
-      line: last
-      count: 2                            # field 2 of the recon line, counting from 1
+  raw_path: text_last/                      # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: text                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "TEXT_LAST_*.zip"                 # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "text_*.txt"                   # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    control:                                # REQUIRED. where says how the recon is read
+      where: inline                         # REQUIRED. file | inline | none
+      line: last                            # REQUIRED if where=inline; not allowed otherwise. first | last
+      count: 2                              # REQUIRED if where=file or inline. Header name (file); field number or header (inline). field 2 of the recon line, counting from 1
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: text_last}

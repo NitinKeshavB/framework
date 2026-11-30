@@ -42,6 +42,7 @@ Config → generate (`.build/` + `lff.manifest`) → deploy (DDL / `registry_syn
 | `framework_curation` | One bundle per project for silver, gold, and data products, with ownership checks and maps | One project each |
 | `framework_examples/ingestion` | Specs for each MVP ingestion kind: SFTP files in a raw volume, SharePoint, and a database. There is no cloud files example, because validation rejects its methods | None |
 | `framework_examples/zip_formats` | Zipped deliveries: one spec per file format and recon style (control file, manifest, inline first or last line, none). Not deployed; tested | None |
+| `framework_examples/format_matrix` | One spec per file format (csv, text, fixed width, parquet, avro, excel) x quarantine style x schema evolution. Not deployed; tested | None |
 | `framework_examples/consumer` | The original single-bundle example. Reference only. | None |
 | `framework_tests` | Package tests. They do not start Spark. | Platform team |
 | `framework_docs` | Contract, end-to-end path, architecture, maintainers, roadmap | Platform team |

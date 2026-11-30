@@ -12,14 +12,14 @@ data:
   classification: internal
 
 source:
-  raw_path: parquet_none/
-  format: parquet
-  schema_evolution: rescue
-  zip:
-    glob: "PARQUET_NONE_*.zip"
-    members: "parquet_*.parquet"
-    control:
-      where: none
+  raw_path: parquet_none/                   # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: parquet                           # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "PARQUET_NONE_*.zip"              # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "parquet_*.parquet"            # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    control:                                # REQUIRED. where says how the recon is read
+      where: none                           # REQUIRED. file | inline | none
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: parquet_none}

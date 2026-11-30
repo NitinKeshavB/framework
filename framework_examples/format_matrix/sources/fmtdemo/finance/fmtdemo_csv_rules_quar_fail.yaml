@@ -1,0 +1,31 @@
+# csv files; rules, default action: a failing row goes to <bronze>_qrntn, good rows load.
+# schema_evolution: fail. A column the file has and the table does not:
+#   stops the file: FAILED 'schema drift', and it is moved to _failed.
+pipeline_id: fmtdemo_csv_rules_quar_fail
+domain: finance
+data_domain: format_matrix
+team: finance_squad
+technical_owner: fmtdemo.owner@jll.com
+layer: bronze
+job_name: fmtdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: csv_rules_quar_fail/
+  format: csv
+  delimiter: ","
+  header: true
+  path_glob: "*.csv"
+  schema_evolution: fail
+
+raw_to_bronze:
+  bronze: {schema: fmtdemo_bronze, table: csv_rules_quar_fail}
+  columns:
+    - {name: record_id, type: "string"}
+    - {name: amount, type: "decimal(18,2)"}
+  rules:
+    - {name: record_id_present, expression: "record_id IS NOT NULL AND length(trim(record_id)) > 0"}
+    - {name: amount_not_negative, expression: "amount >= 0"}

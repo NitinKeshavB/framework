@@ -12,16 +12,16 @@ data:
   classification: internal
 
 source:
-  raw_path: csv_none/
-  format: csv
-  delimiter: ","
-  header: true
-  schema_evolution: rescue
-  zip:
-    glob: "CSV_NONE_*.zip"
-    members: "csv_*.csv"
-    control:
-      where: none
+  raw_path: csv_none/                       # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: csv                               # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: ","                            # REQUIRED for csv and delimited. At most 3 characters, no quote
+  header: true                              # optional. true (default) | false
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "CSV_NONE_*.zip"                  # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "csv_*.csv"                    # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    control:                                # REQUIRED. where says how the recon is read
+      where: none                           # REQUIRED. file | inline | none
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: csv_none}

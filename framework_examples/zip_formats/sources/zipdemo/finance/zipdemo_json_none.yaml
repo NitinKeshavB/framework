@@ -12,14 +12,14 @@ data:
   classification: internal
 
 source:
-  raw_path: json_none/
-  format: json
-  schema_evolution: rescue
-  zip:
-    glob: "JSON_NONE_*.zip"
-    members: "json_*.json"
-    control:
-      where: none
+  raw_path: json_none/                      # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: json                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "JSON_NONE_*.zip"                 # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "json_*.json"                  # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    control:                                # REQUIRED. where says how the recon is read
+      where: none                           # REQUIRED. file | inline | none
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: json_none}

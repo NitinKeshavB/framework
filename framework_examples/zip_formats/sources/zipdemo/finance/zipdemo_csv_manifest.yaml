@@ -12,24 +12,24 @@ data:
   classification: internal
 
 source:
-  raw_path: csv_manifest/
-  format: csv
-  delimiter: ","
-  header: true
-  schema_evolution: rescue
-  zip:
-    glob: "CSV_MANIFEST_*.zip"
-    members: "csv_*.csv"
-    on_fail: block_zip                    # one failed file takes the whole zip out
-    control:
-      where: file
-      file: "csv_manifest.ctl"
-      file_column: FILE_NAME              # ties each control row to its data file
-      count: RECCOUNT
-      sum: RECSUM
-      sum_column: amount
-      delimiter: "|"
-      next_run: hold                      # after a failure take no other zip until it is fixed
+  raw_path: csv_manifest/                   # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: csv                               # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: ","                            # REQUIRED for csv and delimited. At most 3 characters, no quote
+  header: true                              # optional. true (default) | false
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "CSV_MANIFEST_*.zip"              # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "csv_*.csv"                    # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    on_fail: block_zip                      # optional. continue (default) | block_zip. one failed file takes the whole zip out
+    control:                                # REQUIRED. where says how the recon is read
+      where: file                           # REQUIRED. file | inline | none
+      file: "csv_manifest.ctl"              # REQUIRED if where=file; not allowed otherwise. {token} pairs it with its data file
+      file_column: FILE_NAME                # needed when one control file covers several data files (a row per file). ties each control row to its data file
+      count: RECCOUNT                       # REQUIRED if where=file or inline. Header name (file); field number or header (inline)
+      sum: RECSUM                           # optional; needs sum_column. Same form as count
+      sum_column: amount                    # needed with sum. Must be a column declared under raw_to_bronze.columns
+      delimiter: "|"                        # optional. Splits the control file or line. At most 3 characters
+      next_run: hold                        # optional. proceed (default) | hold. after a failure take no other zip until it is fixed
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: csv_manifest}

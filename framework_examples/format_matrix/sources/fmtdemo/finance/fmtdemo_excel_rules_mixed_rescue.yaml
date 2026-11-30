@@ -1,0 +1,33 @@
+# excel files; rules with their own on_fail: the first quarantines, the second blocks the file.
+# schema_evolution: rescue. A column the file has and the table does not:
+#   kept in _rescued_data, the row loads, the file shows WARNING.
+pipeline_id: fmtdemo_excel_rules_mixed_rescue
+domain: finance
+data_domain: format_matrix
+team: finance_squad
+technical_owner: fmtdemo.owner@jll.com
+layer: bronze
+job_name: fmtdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: excel_rules_mixed_rescue/
+  format: excel
+  header_rows: 1
+  data_address: "'Sheet1'!A1"
+  path_glob: "*.xlsx"
+  schema_evolution: rescue
+
+raw_to_bronze:
+  bronze: {schema: fmtdemo_bronze, table: excel_rules_mixed_rescue}
+  columns:
+    - {name: record_id, type: "string"}
+    - {name: amount, type: "decimal(18,2)"}
+  rules:
+    - {name: record_id_present, expression: "record_id IS NOT NULL AND length(trim(record_id)) > 0", on_fail: quarantine}
+    - {name: amount_not_negative, expression: "amount >= 0", on_fail: fail}
+
+quarantine: {schema: fmtdemo_quarantine}

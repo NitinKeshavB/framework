@@ -1,0 +1,28 @@
+# parquet files; a quarantine block and no rules: the table exists; only the framework's own checks use it.
+# schema_evolution: fail. A column the file has and the table does not:
+#   stops the file: FAILED 'schema drift', and it is moved to _failed.
+pipeline_id: fmtdemo_parquet_quarblock_fail
+domain: finance
+data_domain: format_matrix
+team: finance_squad
+technical_owner: fmtdemo.owner@jll.com
+layer: bronze
+job_name: fmtdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: parquet_quarblock_fail/
+  format: parquet
+  path_glob: "*.parquet"
+  schema_evolution: fail
+
+raw_to_bronze:
+  bronze: {schema: fmtdemo_bronze, table: parquet_quarblock_fail}
+  columns:
+    - {name: record_id, type: "string"}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: fmtdemo_quarantine}

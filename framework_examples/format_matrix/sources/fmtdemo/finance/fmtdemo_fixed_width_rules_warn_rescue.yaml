@@ -1,0 +1,33 @@
+# fixed_width files; rules, on_fail warn: a failing row loads; the file shows WARNING.
+# schema_evolution: rescue. A column the file has and the table does not:
+#   kept in _rescued_data, the row loads, the file shows WARNING.
+pipeline_id: fmtdemo_fixed_width_rules_warn_rescue
+domain: finance
+data_domain: format_matrix
+team: finance_squad
+technical_owner: fmtdemo.owner@jll.com
+layer: bronze
+job_name: fmtdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: fixed_width_rules_warn_rescue/
+  format: fixed_width
+  fixed_columns:
+    - {name: record_id, start: 1, length: 6}
+    - {name: amount, start: 7, length: 10}
+  path_glob: "*.txt"
+  schema_evolution: rescue
+
+raw_to_bronze:
+  bronze: {schema: fmtdemo_bronze, table: fixed_width_rules_warn_rescue}
+  columns:
+    - {name: record_id, type: "string"}
+    - {name: amount, type: "decimal(18,2)"}
+  rules:
+    - {name: record_id_present, expression: "record_id IS NOT NULL AND length(trim(record_id)) > 0"}
+    - {name: amount_not_negative, expression: "amount >= 0"}
+  on_fail: warn

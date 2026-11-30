@@ -1,0 +1,12 @@
+source_system: fmtdemo
+domain: finance
+owner: fmtdemo.owner@jll.com
+kind: sftp_files
+
+raw_volume:
+  schema: fmtdemo_raw
+  volume: landing
+
+deliveries:
+  daily:
+    schedule: "0 0 6 * * ?"

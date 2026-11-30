@@ -1,0 +1,85 @@
+---
+name: build-ingestion-spec
+description: Build, explain, or fix a bronze file-ingestion table spec for this framework (csv, delimited, text, fixed_width, json, parquet, avro, excel; plain or inside a zip; quarantine, rules, schema evolution, recon). Use when someone asks how to ingest a file, what an option does, what is mandatory, or gets a ./run.sh generate validation error.
+---
+
+# Build an ingestion spec
+
+The full reference is `framework_examples/SPEC_GUIDE.md`. Read it first: it lists every option,
+when to use it, and what is mandatory. Do not answer from memory; the options change with
+`framework_lff_lib/lakeflow_framework/config.py`, which is the source of truth.
+
+## 1. Find out what the delivery is
+
+Ask only what you cannot tell from the user's message or a sample file:
+
+1. Format: csv, delimited (`.dat` with a separator), text, fixed_width, json, parquet, avro, excel.
+2. Plain files or zip archives? If zip: where does the recon figure live (a control file per data
+   file, one manifest, a first or last line, or none)?
+3. Should a bad row be kept aside (quarantine), dropped, only warned about, or block its file?
+   Or no quarantine at all?
+4. What should happen when the sender adds a column: rescue, add_new_columns, fail, none?
+5. Append only, or keep the latest row per key (scd1) or history (scd2)?
+
+## 2. Copy the nearest example, do not write from scratch
+
+| Need | Copy from |
+| --- | --- |
+| Format x quarantine style x schema evolution | `framework_examples/format_matrix/sources/fmtdemo/finance/fmtdemo_<format>_<style>_<evolution>.yaml` |
+| Zip with a recon record | `framework_examples/zip_formats/sources/zipdemo/finance/zipdemo_<format>_<recon>.yaml` |
+| A source with several tables | `framework_examples/ingestion/sources/` |
+
+Styles: `noquar`, `quarblock`, `rules_quar`, `rules_drop`, `rules_warn`, `rules_fail`, `rules_mixed`.
+Recons: `ctl`, `manifest`, `none`, `first`, `last` (first and last only for csv, delimited, text,
+fixed_width).
+
+Rename `pipeline_id` (it must start with the source system name), the bronze table, `raw_path`,
+the columns, and the globs. Keep the example's comments: they list each option and what is required.
+
+## 3. Mandatory checks before saying it is done
+
+- `format` is set. `csv`/`delimited` have `delimiter`. `fixed_width` has `fixed_columns`. `excel`
+  has `header_rows` (0 or 1) and `data_address`.
+- `on_fail` appears only with `rules`, and in one place (the table or each rule), never both.
+- `add_new_columns` is not used with `fixed_width` or `text`.
+- File-name patterns are globs (`*`, `?`, `{token}` once), not regex. Rule patterns are Java regex
+  with no backslashes: write `[0-9]`, not `\d`, and anchor with `^...$`.
+- Bronze has no `NOT NULL`, no partitions, no table properties. Nullability is a rule
+  (`col IS NOT NULL`); clustering is `bronze.cluster_by` (at most 4, and `_ingest_timestamp` is
+  always first, so a fourth key is dropped).
+- Zip: `zip.glob` ends `.zip`; `control.where` is set; `file` needs `file` and `count`; `inline`
+  needs `line` and `count` and a line format; `sum` needs `sum_column`, a declared column; the table
+  is `append`, with its own `raw_path`.
+
+## 4. Validate, then report what you did not verify
+
+```
+./run.sh generate
+./run.sh check:rules <profile> <warehouse-id>     # needs a workspace; skip if none
+venv/bin/python -m pytest framework_tests/test_format_matrix.py framework_tests/test_zip_examples.py
+```
+
+Tell the user plainly which of these you ran. `generate` and the tests check the spec and the
+generated job; they do not read real parquet, avro, or excel files. Only a run on the workspace does.
+
+## 5. Explaining an error
+
+Look the message up in the "Errors and the fix" table of `SPEC_GUIDE.md`. If it is not there, find
+its text in `config.py`, say what rule it enforces, and add the row to the guide.
+
+## 6. After the table is live
+
+For reloading files, putting rescued values back, or retrying failed files, use
+`framework_docs/BACKFILL_GUIDE.md`: pick the mode, dry-run first, then check the ledger.
+
+## 7. Keeping the guide current
+
+When a connector or option is added (Lakeflow Connect SFTP, SharePoint, JDBC and others), update
+`SPEC_GUIDE.md` section 0 and 8, `.schemas/table-spec.v1.json`, and add an example. Run
+`framework_tests/test_spec_guide.py`: it fails while any is missing.
+
+## Scope
+
+This skill covers bronze ingestion specs, which are built. Silver, gold, and data products
+(ROADMAP phase 2) have no config format yet; when they do, add a section here rather than a
+second skill.

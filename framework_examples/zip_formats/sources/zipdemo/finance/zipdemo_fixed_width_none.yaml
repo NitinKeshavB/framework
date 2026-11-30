@@ -12,17 +12,17 @@ data:
   classification: internal
 
 source:
-  raw_path: fixed_width_none/
-  format: fixed_width
-  fixed_columns:
+  raw_path: fixed_width_none/               # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: fixed_width                       # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  fixed_columns:                            # REQUIRED for fixed_width. Each: name, start (from 1), length
     - {name: record_id, start: 1, length: 6}
     - {name: amount, start: 7, length: 10}
-  schema_evolution: rescue
-  zip:
-    glob: "FIXED_WIDTH_NONE_*.zip"
-    members: "fixed_width_*.txt"
-    control:
-      where: none
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "FIXED_WIDTH_NONE_*.zip"          # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "fixed_width_*.txt"            # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    control:                                # REQUIRED. where says how the recon is read
+      where: none                           # REQUIRED. file | inline | none
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: fixed_width_none}

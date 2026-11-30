@@ -79,6 +79,20 @@
         "file_events": { "type": "boolean" },
         "expect_file": { "type": "boolean" },
         "schema_evolution": { "type": "string", "enum": ["rescue", "add_new_columns", "fail", "none"], "description": "What happens when a file has a column the table does not have. rescue (the default) keeps its values in _rescued_data and loads the row. add_new_columns makes it a column. fail stops the update. none ignores it. Every volume format but yaml; fixed_width refuses add_new_columns." },
+        "infer_schema": { "type": "string", "enum": ["typed", "strings"], "description": "csv, delimited, json with no declared columns: strings lands every column as text, typed lets Auto Loader choose. Refused with declared columns." },
+        "fixed_columns": {
+          "type": "array",
+          "description": "Required for fixed_width: each column's name, start (from 1) and length.",
+          "items": {
+            "type": "object",
+            "required": ["name", "start", "length"],
+            "properties": {
+              "name": { "type": "string" },
+              "start": { "type": "integer", "minimum": 1 },
+              "length": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
         "zip": {
           "type": "object",
           "description": "The table's files arrive inside zips in <volume>/<folder>/. The job extracts them into <raw_path>/<grain>/ before the pipeline and reconciles them after. Append loads only; do not set path_glob.",
@@ -88,6 +102,7 @@
             "glob": { "type": "string", "pattern": "\\.[zZ][iI][pP]$", "description": "The zips' file names, e.g. ABS_*.zip." },
             "members": { "type": "string", "description": "This table's files in a zip, e.g. ABS_{token}.dat. {token} pairs a file with its control file." },
             "folder": { "type": "string", "default": "inbound", "description": "Folder of the volume the zips land in. Must not start with _ or hold the files the table reads." },
+            "grain": { "type": "string", "enum": ["day", "minute", "month"], "default": "day", "description": "The date folder under raw_path: yyyymmdd, yyyymmddhhmi, or yyyymm. Match the delivery's schedule." },
             "on_fail": { "type": "string", "enum": ["continue", "block_zip"], "default": "continue", "description": "block_zip takes every file of a zip with any failed file out of bronze and quarantine." },
             "control": {
               "type": "object",

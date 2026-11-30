@@ -1,0 +1,28 @@
+# excel files; no rules and no quarantine block: no quarantine table; a bad value loads with a warning.
+# schema_evolution: fail. A column the file has and the table does not:
+#   stops the file: FAILED 'schema drift', and it is moved to _failed.
+pipeline_id: fmtdemo_excel_noquar_fail
+domain: finance
+data_domain: format_matrix
+team: finance_squad
+technical_owner: fmtdemo.owner@jll.com
+layer: bronze
+job_name: fmtdemo_daily
+delivery: daily
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: excel_noquar_fail/
+  format: excel
+  header_rows: 1
+  data_address: "'Sheet1'!A1"
+  path_glob: "*.xlsx"
+  schema_evolution: fail
+
+raw_to_bronze:
+  bronze: {schema: fmtdemo_bronze, table: excel_noquar_fail}
+  columns:
+    - {name: record_id, type: "string"}
+    - {name: amount, type: "decimal(18,2)"}

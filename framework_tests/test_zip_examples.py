@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 import shutil
 import zipfile
 from datetime import UTC, datetime
@@ -38,6 +39,14 @@ def _recon(config) -> str:
     if control.where == "file":
         return "manifest" if control.file_column else "ctl"
     return "none"
+
+
+def test_the_spec_guide_names_every_zip_and_control_option():
+    from lakeflow_framework.config import _CONTROL_KEYS, _ZIP_KEYS
+
+    guide = (EXAMPLES.parent / "SPEC_GUIDE.md").read_text(encoding="utf-8")
+    missing = sorted(key for key in _ZIP_KEYS | _CONTROL_KEYS if f"`{key}`" not in guide)
+    assert not missing, f"SPEC_GUIDE.md does not describe: {', '.join(missing)}"
 
 
 def test_every_format_has_every_recon_it_can_take():
@@ -122,9 +131,12 @@ def test_every_example_unpacks_a_zip_it_matches(tmp_path, monkeypatch, config):
 @pytest.mark.parametrize("fmt", sorted(set(FORMATS) - INLINE_FORMATS))
 def test_a_format_with_no_lines_cannot_take_an_inline_recon(tmp_path, fmt):
     spec = (SPECS / f"zipdemo_{fmt}_none.yaml").read_text()
-    spec = spec.replace(
-        "      where: none\n", "      where: inline\n      line: last\n      count: 2\n"
+    spec = re.sub(
+        r"      where: none[^\n]*\n",
+        "      where: inline\n      line: last\n      count: 2\n",
+        spec,
     )
+    assert "where: inline" in spec
     folder = tmp_path / "zipdemo"
     shutil.copytree(SOURCE, folder, ignore=shutil.ignore_patterns("zipdemo_*.yaml"))
     (folder / "finance" / "spec.yaml").write_text(spec)

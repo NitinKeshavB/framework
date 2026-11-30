@@ -12,16 +12,16 @@ data:
   classification: internal
 
 source:
-  raw_path: excel_none/
-  format: excel
-  header_rows: 1
-  data_address: "'Sheet1'!A1"
-  schema_evolution: rescue
-  zip:
-    glob: "EXCEL_NONE_*.zip"
-    members: "excel_*.xlsx"
-    control:
-      where: none
+  raw_path: excel_none/                     # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: excel                             # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  header_rows: 1                            # REQUIRED for excel. 0 | 1
+  data_address: "'Sheet1'!A1"               # REQUIRED for excel. Sheet and first cell
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "EXCEL_NONE_*.zip"                # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "excel_*.xlsx"                 # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    control:                                # REQUIRED. where says how the recon is read
+      where: none                           # REQUIRED. file | inline | none
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: excel_none}

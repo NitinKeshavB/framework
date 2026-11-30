@@ -12,21 +12,21 @@ data:
   classification: internal
 
 source:
-  raw_path: fixed_width_first/
-  format: fixed_width
-  fixed_columns:
+  raw_path: fixed_width_first/              # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: fixed_width                       # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  fixed_columns:                            # REQUIRED for fixed_width. Each: name, start (from 1), length
     - {name: record_id, start: 1, length: 6}
     - {name: amount, start: 7, length: 10}
-  schema_evolution: rescue
-  zip:
-    glob: "FIXED_WIDTH_FIRST_*.zip"
-    members: "fixed_width_*.txt"
-    control:
-      where: inline
-      line: first
-      count: 2                            # field 2 of the recon line, counting from 1
-      sum: 3
-      sum_column: amount
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "FIXED_WIDTH_FIRST_*.zip"         # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "fixed_width_*.txt"            # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    control:                                # REQUIRED. where says how the recon is read
+      where: inline                         # REQUIRED. file | inline | none
+      line: first                           # REQUIRED if where=inline; not allowed otherwise. first | last
+      count: 2                              # REQUIRED if where=file or inline. Header name (file); field number or header (inline). field 2 of the recon line, counting from 1
+      sum: 3                                # optional; needs sum_column. Same form as count
+      sum_column: amount                    # needed with sum. Must be a column declared under raw_to_bronze.columns
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: fixed_width_first}

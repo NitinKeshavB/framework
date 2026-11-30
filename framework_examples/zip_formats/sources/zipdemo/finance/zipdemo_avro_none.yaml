@@ -12,14 +12,14 @@ data:
   classification: internal
 
 source:
-  raw_path: avro_none/
-  format: avro
-  schema_evolution: rescue
-  zip:
-    glob: "AVRO_NONE_*.zip"
-    members: "avro_*.avro"
-    control:
-      where: none
+  raw_path: avro_none/                      # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: avro                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "AVRO_NONE_*.zip"                 # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "avro_*.avro"                  # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    control:                                # REQUIRED. where says how the recon is read
+      where: none                           # REQUIRED. file | inline | none
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: avro_none}

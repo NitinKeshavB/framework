@@ -12,19 +12,19 @@ data:
   classification: internal
 
 source:
-  raw_path: parquet_ctl/
-  format: parquet
-  schema_evolution: rescue
-  zip:
-    glob: "PARQUET_CTL_*.zip"
-    members: "parquet_{token}.parquet"
-    control:
-      where: file
-      file: "parquet_{token}.ctl"         # same token as the data file
-      count: RECCOUNT                     # header names of the control file
-      sum: RECSUM
-      sum_column: amount
-      delimiter: "|"
+  raw_path: parquet_ctl/                    # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: parquet                           # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+    glob: "PARQUET_CTL_*.zip"               # REQUIRED. Archive name: * and ?, ends .zip, no {token}
+    members: "parquet_{token}.parquet"      # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    control:                                # REQUIRED. where says how the recon is read
+      where: file                           # REQUIRED. file | inline | none
+      file: "parquet_{token}.ctl"           # REQUIRED if where=file; not allowed otherwise. {token} pairs it with its data file. same token as the data file
+      count: RECCOUNT                       # REQUIRED if where=file or inline. Header name (file); field number or header (inline). header names of the control file
+      sum: RECSUM                           # optional; needs sum_column. Same form as count
+      sum_column: amount                    # needed with sum. Must be a column declared under raw_to_bronze.columns
+      delimiter: "|"                        # optional. Splits the control file or line. At most 3 characters
 
 raw_to_bronze:
   bronze: {schema: zipdemo_bronze, table: parquet_ctl}

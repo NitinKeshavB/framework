@@ -32,7 +32,7 @@ What is built, what phase 1 covers, and what has not been verified.
 - the pipeline and job generated per project, with triggers on the tables it waits for (`table_update` with `ALL_UPDATED`), and what happens at a `deadline`;
 - the registry rows for project-owned tables (`owner_kind` is already `project`).
 
-Start with one silver and one gold example and review the shape before building.
+Start with one silver and one gold example and review the shape before building. A Claude Code skill, `.claude/skills/build-ingestion-spec`, already guides users through bronze specs; extend it with the silver and gold format once it exists.
 
 **3. Deliberately outside the framework (owned by each domain).** Schemas and the raw volume exist before a deploy. The framework does not create them. The catalog, the foreign catalogs, and the external locations also exist already.
 
