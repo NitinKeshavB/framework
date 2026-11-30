@@ -1,12 +1,15 @@
 # csv files in a zip; recon: the last line of the data file (stripped before load).
-pipeline_id: zipdemo_csv_last
+
+spec_version: 1
+pipeline_id: zipdemo_csv_lastline_recon
 domain: finance
-data_domain: zip_examples
+data_domain: gl_accounting
+description: General ledger extractas zip file 
 team: finance_squad
 technical_owner: zipdemo.owner@jll.com
 layer: bronze
 job_name: zipdemo_daily
-delivery: daily
+delivery: zip_evening    
 requested_by: finance
 data:
   classification: internal
