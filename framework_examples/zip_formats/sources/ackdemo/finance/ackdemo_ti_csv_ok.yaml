@@ -1,0 +1,35 @@
+# A plain csv (not zipped) that is taken only once its .OK has arrived.
+#
+#   inbound/TI_20261101060000AU.csv
+#   inbound/TI_20261101060000AU.csv.OK
+#
+# inbound (instead of zip) moves the file into <raw_path>/<grain>/TI_20261101060000AU.csv: a
+# rename, no copy. The .OK moves to _unpacked/<grain>/ and the ledger row says "acknowledged by".
+pipeline_id: ackdemo_ti_csv_ok
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: ti_au/
+  format: csv
+  delimiter: ","
+  inbound:                                  # plain files: glob, folder, grain, on_fail, control, acknowledge
+    glob: "TI_*AU.csv"                      # REQUIRED. The data file's name. Not .zip, no {token}
+    acknowledge:
+      wait: 2h                              # TI_<...>AU.csv.OK within 2h of the csv
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: ti_au}
+  columns:
+    - {name: txn_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

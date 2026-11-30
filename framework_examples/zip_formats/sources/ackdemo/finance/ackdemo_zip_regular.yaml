@@ -1,0 +1,29 @@
+# A zip with no control and no acknowledge: unzipped and loaded like any other delivery.
+# No recon, no waiting, no extra ledger rows beyond the zip's own. The smallest zip block there is.
+pipeline_id: ackdemo_zip_regular
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: broker/
+  format: csv
+  delimiter: ","
+  zip:
+    glob: "BROKER_*.zip"
+    members: "*.csv"
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: broker}
+  columns:
+    - {name: broker_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

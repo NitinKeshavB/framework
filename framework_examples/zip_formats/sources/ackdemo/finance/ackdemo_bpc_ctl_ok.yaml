@@ -1,0 +1,50 @@
+# BPC zip with a .ctl per data file, and a .OK for each .ctl beside the zip.
+#
+#   inbound/BPC_GRP_260427_060000_1.ZIP            the delivery
+#     BCAB_GRP_PRD_260427_01730.dat                data, | delimited, header with TWBTRG
+#     BCAB_GRP_PRD_260427_01730.ctl                FS|DLV_DATE|DLV_NO|P_DLV_NO|RECSUM|RECCOUNT
+#   inbound/BCAB_GRP_PRD_260427_01730.ctl.OK       the sender's "complete" signal (empty file)
+#
+# Taken only when every .ctl in the zip has its .ctl.OK. Until then each run writes a WARNING
+# (archive: waiting: ...). 2h after the zip arrived without it: FAILED (archive: acknowledgement
+# missing: ...) and the zip goes to _failed/. The row count must equal RECCOUNT and the sum of
+# TWBTRG must equal RECSUM; a .dat without a TWBTRG column fails the whole zip before anything loads.
+pipeline_id: ackdemo_bpc_ctl_ok
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: bpc/                            # REQUIRED. Members go to <raw_path>/<grain>/<zip>__<member>
+  format: delimited
+  delimiter: "|"
+  header: true
+  zip:
+    glob: "BPC_GRP_*.ZIP"                   # REQUIRED. The zip's name; matched in its case
+    members: "BCAB_GRP_PRD_{token}.dat"     # REQUIRED. {token} pairs each .dat with its .ctl
+    control:                                # optional. Here: one control file per data file
+      where: file
+      file: "BCAB_GRP_PRD_{token}.ctl"
+      count: RECCOUNT                       # header name in the .ctl
+      sum: RECSUM                           # header name in the .ctl
+      sum_column: TWBTRG                    # NUM(15,2) amount summed against RECSUM. Must be in every .dat
+      delimiter: "|"
+    acknowledge:                            # optional. Leave out and nothing waits
+      of: control                           # one <control file>.OK per .ctl in the zip
+      wait: 2h                              # REQUIRED. From the zip's arrival: 30m | 2h | 1d
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: bpc}
+  columns:
+    - {name: SALES_UNIT, type: string}
+    - {name: PRODUCT_CODE, type: string}
+    - {name: TWBTRG, type: "decimal(15,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

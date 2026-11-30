@@ -1,0 +1,36 @@
+# A plain fixed-width file whose first line is the recon header. No acknowledgement: it is taken
+# as soon as it lands, its header line is left out, and its count is checked after load.
+#
+#   inbound/GL_20261101.txt                        H 2  then fixed-width rows
+pipeline_id: ackdemo_inbound_fixed_first
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: gl/
+  format: fixed_width
+  fixed_columns:
+    - {name: entry_id, start: 1, length: 6}
+    - {name: amount, start: 7, length: 10}
+  inbound:
+    glob: "GL_*.txt"
+    control:
+      where: inline
+      line: first
+      count: 2                              # field 2 of the first line, split on spaces
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: gl}
+  columns:
+    - {name: entry_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

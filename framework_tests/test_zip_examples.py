@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 import shutil
 import zipfile
@@ -78,6 +79,19 @@ def _member(config) -> str:
     return config.zip.members.replace(TOKEN, "0001").replace("*", "20261101")
 
 
+def _rows(config) -> str:
+    """Two data rows, led by a header naming the sum column where the format has one."""
+
+    if config.file_format in ("csv", "delimited") and config.header:
+        d = config.delimiter
+        return f"record_id{d}amount\nA00001{d}10.25\nA00002{d}20.25\n"
+    if config.file_format == "json":
+        return (
+            '{"record_id": "A00001", "amount": 10.25}\n{"record_id": "A00002", "amount": 20.25}\n'
+        )
+    return "A00001     10.25\nA00002     20.25\n"
+
+
 def _members(config) -> dict[str, bytes]:
     """A zip holding one data file this table takes, and its recon, as the spec describes."""
 
@@ -87,10 +101,11 @@ def _members(config) -> dict[str, bytes]:
     if config.file_format in INLINE_FORMATS and control.where == "inline":
         joiner = config.delimiter or " "
         recon = joiner.join(["T", "2", "30.50"] if summed else ["T", "2"]) + "\n"
-        rows = "A00001     10.25\nA00002     20.25\n"
+        rows = _rows(config)
         body = recon + rows if control.line == "first" else rows + recon
         return {name: body.encode()}
-    files = {name: b"bytes the pipeline reads, whatever the format"}
+    text_like = config.file_format in ("csv", "delimited", "json", "text", "fixed_width")
+    files = {name: _rows(config).encode() if text_like else b"bytes the pipeline reads"}
     if control.where == "file":
         values = ["2", "30.50"] if summed else ["2"]
         header = ["RECCOUNT", "RECSUM"] if summed else ["RECCOUNT"]
@@ -125,7 +140,148 @@ def test_every_example_unpacks_a_zip_it_matches(tmp_path, monkeypatch, config):
     if config.zip.control.sum is not None:
         assert member.recon_sum == "30.50"
     if config.zip.control.where == "inline":
-        assert written.read_text() == "A00001     10.25\nA00002     20.25\n"
+        assert written.read_text() == _rows(config)
+
+
+ACK_SOURCE = EXAMPLES / "sources" / "ackdemo"
+
+
+def _ack_configs():
+    return validate_configs(
+        sorted((ACK_SOURCE / "finance").glob("ackdemo_*.yaml")), catalog="framework_dev"
+    )
+
+
+ACK_DELIVERIES = {
+    "ackdemo_bpc_ctl_ok": (
+        "BPC_GRP_260427_060000_1.ZIP",
+        {
+            "BCAB_GRP_PRD_260427_01730.dat": "SALES_UNIT|PRODUCT_CODE|TWBTRG\nV1|P1|10.25\nV2|P2|20.25\n",
+            "BCAB_GRP_PRD_260427_01730.ctl": "FS|RECSUM|RECCOUNT\n0710|30.50|2\n",
+        },
+        ["BCAB_GRP_PRD_260427_01730.ctl.OK"],
+    ),
+    "ackdemo_zip_delivery_ok": (
+        "CLAIMS_20261101.zip",
+        {
+            "claims_nsw.csv": "claim_id,amount\nC1,1.00\n",
+            "claims_vic.csv": "claim_id,amount\nC2,2\n",
+        },
+        ["CLAIMS_20261101.zip.ok"],
+    ),
+    "ackdemo_zip_data_ok": (
+        "POLICY_20261101.zip",
+        {"policy_01.csv": "policy_id,premium\nP1,1.50\nP2,2.50\nT,2,4.00\n"},
+        ["policy_01.csv.OK"],
+    ),
+    "ackdemo_zip_manifest_done": (
+        "LEDGER_20261101.zip",
+        {
+            "ledger_a.json": '{"entry_id": "E1", "amount": 5}\n',
+            "ledger.ctl": "FILE_NAME|RECCOUNT|RECSUM\nledger_a.json|1|5\n",
+        },
+        ["LEDGER_20261101.zip.done"],
+    ),
+    "ackdemo_zip_regular": (
+        "BROKER_20261101.zip",
+        {"a.csv": "broker_id,amount\nB1,1\n"},
+        [],
+    ),
+    "ackdemo_ti_csv_ok": (
+        "TI_20261101060000AU.csv",
+        "txn_id,amount\nT1,1.00\n",
+        ["TI_20261101060000AU.csv.OK"],
+    ),
+    "ackdemo_ti_csv_trailer_ok": (
+        "TI_20261101060000NZ.csv",
+        "txn_id,amount\nT1,1.00\nT2,2.00\nT,2,3.00\n",
+        ["TI_20261101060000NZ.csv.OK"],
+    ),
+    "ackdemo_inbound_fixed_first": (
+        "GL_20261101.txt",
+        "H 2\nE00001     10.25\nE00002     20.25\n",
+        [],
+    ),
+    "ackdemo_inbound_parquet_ok": ("RISK_20261101.parquet", b"PAR1", ["RISK_20261101.parquet.ok"]),
+    "ackdemo_inbound_regular": ("BROKER_20261101.csv", "broker_id,amount\nB1,1.00\n", []),
+    "ackdemo_inbound_rowcount": ("ROWCOUNT_20261101.parquet", b"PAR1", []),
+    "ackdemo_finmwbnr_csv_last": (
+        "finmwbnr_csv_last.20260425.160032",
+        "policy_no,amount\nP1,1.00\nP2,2.00\nT,2,3.00\n",
+        ["finmwbnr_csv_last.20260425.160032.OK"],
+    ),
+    "ackdemo_finmwbnr_csv_first": (
+        "finmwbnr_csv_first.20260425.160032",
+        "T,2,3.00\npolicy_no,amount\nP1,1.00\nP2,2.00\n",
+        ["finmwbnr_csv_first.20260425.160032.OK"],
+    ),
+    "ackdemo_finmwbnr_delimited_last": (
+        "finmwbnr_delimited_last.20260425.160032",
+        "policy_no|amount\nP1|1.00\nP2|2.00\nT|2|3.00\n",
+        ["finmwbnr_delimited_last.20260425.160032.OK"],
+    ),
+    "ackdemo_finmwbnr_delimited_first": (
+        "finmwbnr_delimited_first.20260425.160032",
+        "T|2|3.00\npolicy_no|amount\nP1|1.00\nP2|2.00\n",
+        ["finmwbnr_delimited_first.20260425.160032.OK"],
+    ),
+}
+
+
+def test_every_acknowledgement_example_has_a_sample_delivery():
+    assert {c.pipeline_id for c in _ack_configs()} == set(ACK_DELIVERIES)
+
+
+def test_the_acknowledgement_examples_generate_one_job_for_zips_and_plain_files(tmp_path: Path):
+    shutil.copytree(ACK_SOURCE, tmp_path / "sources" / "ackdemo")
+    generate(tmp_path)
+    document = yaml.safe_load(
+        (tmp_path / BUILD_DIR / "resources" / "ackdemo_half_hourly.job.yml").read_text()
+    )
+    tasks = {
+        t["task_key"]: t for t in document["resources"]["jobs"]["ackdemo_half_hourly"]["tasks"]
+    }
+    taken = tasks["unpack_zips"]["spark_python_task"]["parameters"][4:]
+    assert sorted(taken) == sorted(ACK_DELIVERIES)
+    assert "reconcile_zips" in tasks
+
+
+@pytest.mark.parametrize("config", _ack_configs(), ids=lambda c: c.pipeline_id)
+def test_every_acknowledgement_example_waits_then_takes_its_delivery(tmp_path, monkeypatch, config):
+    root = tmp_path / "vol"
+    inbound = root / "inbound"
+    inbound.mkdir(parents=True)
+    monkeypatch.setattr(zip_ingest, "volume_root", lambda path: root)
+    config = dataclasses.replace(
+        config, path=f"{root / config.path.rstrip('/').rsplit('/', 1)[1]}/"
+    )
+    name, body, acks = ACK_DELIVERIES[config.pipeline_id]
+    path = inbound / name
+    if isinstance(body, dict):
+        with zipfile.ZipFile(path, "w") as archive:
+            for member, data in body.items():
+                archive.writestr(member, data)
+    else:
+        path.write_bytes(body if isinstance(body, bytes) else body.encode())
+    stamp = NOW.timestamp() - 60
+    os.utime(path, (stamp, stamp))
+
+    if acks:
+        (waiting,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+        assert waiting.status == "WARNING" and all(
+            a.upper() in waiting.message.upper() for a in acks
+        )
+        for ack in acks:
+            (inbound / ack).write_text("")
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert outcome.status == "PROCESSED", outcome.message
+    assert not list(inbound.iterdir())  # the delivery and its acknowledgements all moved
+    for member in outcome.members:
+        assert Path(member.path).is_file()
+        if config.zip.control.where != "none":
+            assert member.recon_count is not None
 
 
 @pytest.mark.parametrize("fmt", sorted(set(FORMATS) - INLINE_FORMATS))

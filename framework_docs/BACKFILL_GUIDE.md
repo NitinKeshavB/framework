@@ -73,9 +73,10 @@ It also resets the change feed history, so a silver table that reads it must be 
 files are judged again and fail again unless the rule or the file changed. It needs `confirm=true`
 and the job waits for the update, up to 6 hours.
 
-A zip table: name the zip (`files=ABS_20261101.zip`) to extract it again into the grain it was first
-processed in. Only that zip's files are replaced, its recon is checked as in a regular run, and the
-zip ends in `_unpacked/<grain>/` when it reconciles or `_failed/<grain>/` when not.
+A zip or inbound table: name the delivery (`files=ABS_20261101.zip`, or `files=TI_20261101060000AU.csv`
+for a plain file) to take it again into the grain it was first processed in. Only that delivery's
+files are replaced, its recon is checked as in a regular run, and it ends in `_unpacked/<grain>/`
+when it reconciles or `_failed/<grain>/` when not. A backfill does not wait for a `.OK` file.
 
 ---
 
@@ -118,8 +119,10 @@ A file is `FAILED` in `ledger_detail` for one of these reasons. Fix the cause fi
 | `blocked by fail rule(s): <rules>` | a `fail` rule, or `on_fail: fail`, hit a row | Correct the data and resubmit, or change the rule. Or backfill with `on_fail=quarantine` to load the good rows |
 | `schema drift: ...` | `schema_evolution: fail` and the file has a new column. The message gives the lines to add | Add the columns under `raw_to_bronze.columns` with their types, deploy |
 | `file has no rows` | an empty file | Resubmit a file with rows |
-| `recon count: ...` / `recon sum: ...` / `recon file missing: ...` | a zip's recon did not match, or its control file was missing | Get a corrected zip; put it back in the zip folder (default `inbound/`) |
-| `already processed: ...` | the same zip name arrived twice | Rename or confirm it is a true duplicate |
+| `recon count: ...` / `recon sum: ...` / `recon file missing: ...` | a delivery's recon did not match, or its control file was missing | Get a corrected delivery; put it back in the inbound folder (default `inbound/`) |
+| `recon sum column ... is not in ...` | a data file has no column named by `sum_column` | Send the file with that column, or correct `sum_column` |
+| `archive: acknowledgement missing: ...` | the `.OK` did not arrive within `wait` | Confirm with the sender, then backfill the delivery by name. A backfill does not wait for the `.OK` |
+| `already processed: ...` | the same delivery name arrived twice | Rename or confirm it is a true duplicate |
 | `archive: corrupt or truncated zip` / `encrypted zip` / `zip inside a zip` | the zip cannot be read | Get a good zip |
 
 Where a failed file sits: a blocked or drifted file is moved by the `park_failed_files` task to
@@ -143,9 +146,10 @@ Notes:
 
 - `mode=failed` is the only mode (with `mode=files` by name) that looks in `_failed`. `dates`, no
   selection, and `full_refresh` never do, so a blocked file is not run again by accident.
-- A zip taken whole can be reprocessed by name: `mode=failed files=ABS_20261101.zip`. A corrected
-  copy in the zip folder is used first. The zip is extracted into the grain it was first processed
-  in, and a file the new zip no longer has is taken out of the table.
+- A delivery taken whole can be reprocessed by name: `mode=failed files=ABS_20261101.zip`, or
+  `files=TI_20261101060000AU.csv` for a plain inbound file. A corrected copy in the inbound folder is
+  used first. It is taken into the grain it was first processed in, and a file the new delivery no
+  longer has is taken out of the table. The `.OK` is not waited for again.
 - With a zip table under `next_run: hold`, other zips wait until the failed one loads and reconciles.
 - A job has no "succeeded with warning" status. The warning is in the task output and the ledger.
 

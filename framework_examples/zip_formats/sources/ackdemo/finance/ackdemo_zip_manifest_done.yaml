@@ -1,0 +1,44 @@
+# A zip with one manifest control file for all its data files, acknowledged by <zip>.done.
+#
+#   inbound/LEDGER_20261101.zip
+#     ledger_a.json, ledger_b.json                 json lines
+#     ledger.ctl                                   FILE_NAME|RECCOUNT|RECSUM, a row per data file
+#   inbound/LEDGER_20261101.zip.done               a sender that writes .done instead of .OK
+pipeline_id: ackdemo_zip_manifest_done
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: ledger/
+  format: json
+  zip:
+    glob: "LEDGER_*.zip"
+    members: "ledger_*.json"
+    on_fail: block_zip                      # one failed file takes the whole zip out
+    control:
+      where: file
+      file: "ledger.ctl"
+      file_column: FILE_NAME                # the manifest row's data file name
+      count: RECCOUNT
+      sum: RECSUM
+      sum_column: amount                    # read from the first json record of each file
+      delimiter: "|"
+    acknowledge:
+      wait: 4h
+      suffix: .done                         # default .OK. Starts with ".", at most 10 characters
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: ledger}
+  columns:
+    - {name: entry_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

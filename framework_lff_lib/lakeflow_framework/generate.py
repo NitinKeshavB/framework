@@ -406,8 +406,9 @@ def _check_zip_members(configs: list[PipelineConfig]) -> None:
                 continue
             if _globs_meet(first.zip.members, second.zip.members):
                 raise ValueError(
-                    f"{first.pipeline_id} and {second.pipeline_id} read the same zips and their "
-                    f"zip.members ({first.zip.members}, {second.zip.members}) can match one file; "
+                    f"{first.pipeline_id} and {second.pipeline_id} read the same deliveries and "
+                    f"their {first.zip.key} patterns ({first.zip.members}, {second.zip.members}) "
+                    "can match one file; "
                     "give each table a pattern only its files match"
                 )
 

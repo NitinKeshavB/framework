@@ -17,10 +17,10 @@ source:
   delimiter: "|"                            # REQUIRED for csv and delimited. At most 3 characters, no quote
   header: true                              # optional. true (default) | false
   schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
-  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+  zip:                                      # REQUIRED for a zipped table. Needs glob and members. Append loads only
     glob: "DELIMITED_CTL_*.zip"             # REQUIRED. Archive name: * and ?, ends .zip, no {token}
     members: "delimited_{token}.dat"        # REQUIRED. Data file name in the zip: * and ?, {token} at most once
-    control:                                # REQUIRED. where says how the recon is read
+    control:                                # optional; left out = where: none. where says how the recon is read
       where: file                           # REQUIRED. file | inline | none
       file: "delimited_{token}.ctl"         # REQUIRED if where=file; not allowed otherwise. {token} pairs it with its data file. same token as the data file
       count: RECCOUNT                       # REQUIRED if where=file or inline. Header name (file); field number or header (inline). header names of the control file

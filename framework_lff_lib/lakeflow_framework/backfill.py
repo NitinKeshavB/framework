@@ -415,13 +415,19 @@ def check_files_belong(config: PipelineConfig, selection: Selection) -> None:
     """
 
     for path in selection.paths:
-        if config.zip is not None and path.lower().endswith(".zip"):
-            continue  # a zip sits in the zip folder, _failed, or _unpacked, never in the table's
+        if config.zip is not None and _is_delivery(config, path):
+            continue  # a delivery sits in the inbound folder, _failed, or _unpacked, not the table's
         if not plain_path(path).startswith(config.path):
             raise BackfillError(
                 f"{path} is not in this table's folder {config.path}: "
                 "give the table that reads it, or a path inside that folder"
             )
+
+
+def _is_delivery(config: PipelineConfig, path: str) -> bool:
+    from lakeflow_framework.zip_ingest import is_delivery_item
+
+    return is_delivery_item(config, path)
 
 
 def _plain_path(path: str) -> str:

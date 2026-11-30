@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -96,6 +97,12 @@ ZIP_ON_FAIL = ("continue", "block_zip")
 CONTROL_WHERE = ("file", "inline", "none")
 CONTROL_LINES = ("first", "last")
 NEXT_RUN = ("proceed", "hold")
+# What an acknowledgement file (``<name><suffix>``) is named after: the delivery itself (the zip or
+# the plain file), each control file in a zip, or each data file in a zip.
+ACK_OF = ("delivery", "control", "data")
+ACK_SUFFIX = ".OK"
+_ACK_WAIT = re.compile(r"^\s*(\d+)\s*([smhd])\s*$")
+_ACK_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 # Formats whose recon can be a line of the data file: the file is read as lines.
 INLINE_FORMATS = frozenset({"csv", "delimited", "text", "fixed_width"})
 # The part of a member name, and of its control file's name, that ties the two together.
@@ -166,10 +173,32 @@ class Control:
 
 
 @dataclass(frozen=True)
+class Acknowledge:
+    """A delivery is taken only once its acknowledgement file, ``<name><suffix>``, is in the
+    inbound folder too. ``of`` says what ``name`` is (see ACK_OF). Until ``wait`` has passed since
+    the delivery arrived each run records it waiting; after that it fails."""
+
+    wait: timedelta
+    of: str = "delivery"
+    suffix: str = ACK_SUFFIX
+
+    @property
+    def wait_text(self) -> str:
+        seconds = int(self.wait.total_seconds())
+        for unit in ("d", "h", "m"):
+            if seconds % _ACK_UNITS[unit] == 0:
+                return f"{seconds // _ACK_UNITS[unit]}{unit}"
+        return f"{seconds}s"
+
+
+@dataclass(frozen=True)
 class ZipSource:
-    """A table whose files arrive inside zips. ``members`` picks this table's data files in a zip
-    (with ``{token}`` when a control file is paired by name). ``grain`` comes from the delivery's
-    schedule: minute, day, or month."""
+    """A table whose files arrive in the inbound folder and are taken from there into its raw path.
+
+    ``packed`` (``source.zip``): the deliveries are zips; ``members`` picks this table's data files
+    in one (with ``{token}`` when a control file is paired by name). Not packed
+    (``source.inbound``): each delivery is one plain data file, and ``members`` is ``glob``.
+    ``grain`` comes from the delivery's schedule: minute, day, or month."""
 
     glob: str
     members: str
@@ -177,11 +206,20 @@ class ZipSource:
     folder: str = ZIP_FOLDER
     on_fail: str = "continue"
     grain: str = "day"
+    acknowledge: Acknowledge | None = None
+    packed: bool = True
+
+    @property
+    def key(self) -> str:
+        return "zip" if self.packed else "inbound"
 
     @property
     def member_glob(self) -> str:
-        """The data files' names once written: the zip name, ``__``, then the member's name."""
+        """The data files' names once written: the zip name, ``__``, then the member's name. A plain
+        file keeps its own name."""
 
+        if not self.packed:
+            return self.glob
         return "*" + MEMBER_SEPARATOR + self.members.replace(TOKEN, "*")
 
 
@@ -454,10 +492,10 @@ class PipelineConfig:
             _put(source, "header_rows", self.header_rows)
             _put(source, "data_address", self.data_address)
             _put(source, "max_files_per_trigger", self.max_files_per_trigger)
-            # A zip table's path_glob is made from zip.members, so only the block is written.
+            # A zip or inbound table's path_glob is made from the block, so only the block is written.
             _put(source, "path_glob", None if self.zip else self.path_glob)
             if self.zip:
-                source["zip"] = _zip_document(self.zip)
+                source[self.zip.key] = _zip_document(self.zip)
             _put(source, "multiline", True if self.json_multiline else None)
             _put(source, "file_events", True if self.file_events else None)
             _put(source, "expect_file", True if self.expect_file else None)
@@ -817,10 +855,11 @@ def compose_document(
         detail = deliveries.get(str(spec.get("delivery") or "")) or {}
         if isinstance(detail, dict) and detail.get("schedule") and "expect_file" not in authored:
             authored["expect_file"] = True
-        zipped = authored.get("zip")
-        if isinstance(zipped, dict) and "grain" not in zipped:
-            schedule = detail.get("schedule") if isinstance(detail, dict) else None
-            authored["zip"] = {**zipped, "grain": schedule_grain(schedule)}
+        for gated in ("zip", "inbound"):
+            zipped = authored.get(gated)
+            if isinstance(zipped, dict) and "grain" not in zipped:
+                schedule = detail.get("schedule") if isinstance(detail, dict) else None
+                authored[gated] = {**zipped, "grain": schedule_grain(schedule)}
         source_section = {"system": system, "path": path, **authored}
         document["source_to_raw"] = {"method": "volume_files", "source": source_section}
     elif kind == DATABASE_KIND:
@@ -1140,6 +1179,7 @@ _FILE_ONLY_KEYS = frozenset(
         "fixed_columns",
         "external_location",
         "zip",
+        "inbound",
     }
 )
 _DATABASE_ONLY_KEYS = frozenset({"catalog", "table", "mode"})
@@ -1301,12 +1341,20 @@ def _parse_file_source(
             ok = False
 
     zip_source: ZipSource | None = None
-    if source.get("zip") is not None:
-        zip_source = _zip_source(source["zip"], file_format, load_method, label, errors)
+    gated = [key for key in ("zip", "inbound") if source.get(key) is not None]
+    if len(gated) > 1:
+        errors.append(f"{label}: set zip (zipped deliveries) or inbound (plain files), not both")
+        ok = False
+    elif gated:
+        key = gated[0]
+        zip_source = _zip_source(
+            source[key], file_format, load_method, label, errors, packed=key == "zip"
+        )
         if zip_source is None:
             ok = False
         elif source.get("path_glob"):
-            errors.append(f"{label}: a zip table picks its files with zip.members, not path_glob")
+            picks = "zip.members" if key == "zip" else "inbound.glob"
+            errors.append(f"{label}: a {key} table picks its files with {picks}, not path_glob")
             ok = False
 
     if not ok:
@@ -1331,7 +1379,9 @@ def _parse_file_source(
     )
 
 
-_ZIP_KEYS = frozenset({"glob", "members", "folder", "on_fail", "grain", "control"})
+_ZIP_KEYS = frozenset({"glob", "members", "folder", "on_fail", "grain", "control", "acknowledge"})
+_INBOUND_KEYS = _ZIP_KEYS - {"members"}
+_ACK_KEYS = frozenset({"of", "suffix", "wait"})
 _CONTROL_KEYS = frozenset(
     {"where", "file", "file_column", "count", "sum", "sum_column", "line", "delimiter", "next_run"}
 )
@@ -1369,76 +1419,138 @@ def _recon_field(value: Any, key: str, label: str, errors: list[str]) -> str | i
 
 
 def _zip_source(
-    value: Any, file_format: str, load_method: str, label: str, errors: list[str]
+    value: Any,
+    file_format: str,
+    load_method: str,
+    label: str,
+    errors: list[str],
+    *,
+    packed: bool = True,
 ) -> ZipSource | None:
+    key = "zip" if packed else "inbound"
     if not isinstance(value, dict):
-        errors.append(f"{label}: zip must be a mapping")
+        errors.append(f"{label}: {key} must be a mapping")
         return None
     found = len(errors)
-    unknown = sorted(set(value) - _ZIP_KEYS)
+    unknown = sorted(set(value) - (_ZIP_KEYS if packed else _INBOUND_KEYS))
     if unknown:
-        errors.append(f"{label}: zip does not take {', '.join(unknown)}")
+        errors.append(f"{label}: {key} does not take {', '.join(unknown)}")
     if load_method != "volume_files":
-        errors.append(f"{label}: zip applies to files read from a raw volume")
-    glob = _name_pattern(value.get("glob"), "zip.glob", label, errors)
-    if glob and (TOKEN in glob or not glob.lower().endswith(".zip")):
+        errors.append(f"{label}: {key} applies to files read from a raw volume")
+    glob = _name_pattern(value.get("glob"), f"{key}.glob", label, errors)
+    if packed and glob and (TOKEN in glob or not glob.lower().endswith(".zip")):
         errors.append(f"{label}: zip.glob names the archives, ending .zip, without {TOKEN}")
-    members = _name_pattern(value.get("members"), "zip.members", label, errors)
+    if not packed and glob and (TOKEN in glob or glob.lower().endswith(".zip")):
+        errors.append(
+            f"{label}: inbound.glob names the data files, without {TOKEN}; zips use source.zip"
+        )
+    members = _name_pattern(value.get("members"), "zip.members", label, errors) if packed else glob
     folder = str(value.get("folder") or ZIP_FOLDER).strip("/")
     if not folder or folder.startswith(("_", ".")) or "//" in folder or ".." in folder.split("/"):
-        errors.append(f"{label}: zip.folder is a folder of the volume that does not start with _")
+        errors.append(f"{label}: {key}.folder is a folder of the volume that does not start with _")
     on_fail = str(value.get("on_fail") or "continue")
     if on_fail not in ZIP_ON_FAIL:
-        errors.append(f"{label}: zip.on_fail must be one of {', '.join(ZIP_ON_FAIL)}")
+        errors.append(f"{label}: {key}.on_fail must be one of {', '.join(ZIP_ON_FAIL)}")
     grain = str(value.get("grain") or "day")
     if grain not in GRAIN_FORMAT:
-        errors.append(f"{label}: zip.grain must be one of {', '.join(GRAIN_FORMAT)}")
-    control = _control(value.get("control"), file_format, members, label, errors)
+        errors.append(f"{label}: {key}.grain must be one of {', '.join(GRAIN_FORMAT)}")
+    control = _control(value.get("control"), file_format, members, label, errors, key=key)
+    if control is not None and not packed and control.where == "file":
+        errors.append(
+            f"{label}: inbound.control.where file needs a zip holding the control file; "
+            "use inline or none"
+        )
+    acknowledge = None
+    if value.get("acknowledge") is not None:
+        acknowledge = _acknowledge(value["acknowledge"], control, key, label, errors)
     if len(errors) > found or not (glob and members and control):
         return None
-    return ZipSource(glob, members, control, folder, on_fail, grain)
+    return ZipSource(glob, members, control, folder, on_fail, grain, acknowledge, packed)
+
+
+def _acknowledge(
+    value: Any, control: Control | None, key: str, label: str, errors: list[str]
+) -> Acknowledge | None:
+    if not isinstance(value, dict):
+        errors.append(f"{label}: {key}.acknowledge must be a mapping with wait, such as wait: 2h")
+        return None
+    unknown = sorted(set(value) - _ACK_KEYS)
+    if unknown:
+        errors.append(f"{label}: {key}.acknowledge does not take {', '.join(unknown)}")
+    of = str(value.get("of") or "delivery")
+    if of not in ACK_OF:
+        errors.append(f"{label}: {key}.acknowledge.of must be one of {', '.join(ACK_OF)}")
+        return None
+    if key == "inbound" and of != "delivery":
+        errors.append(f"{label}: inbound.acknowledge.of is delivery: the file is the delivery")
+    if of == "control" and (control is None or control.where != "file"):
+        errors.append(f"{label}: zip.acknowledge.of control needs zip.control.where file")
+    suffix = str(value.get("suffix") or ACK_SUFFIX)
+    if not suffix.startswith(".") or len(suffix) > 10 or not _NAME_PATTERN.match(suffix):
+        errors.append(f"{label}: {key}.acknowledge.suffix is a file name ending, such as .OK")
+    wait = _ACK_WAIT.match(str(value.get("wait") or ""))
+    if not wait or int(wait.group(1)) == 0:
+        errors.append(
+            f"{label}: {key}.acknowledge.wait is how long a delivery waits for its "
+            "acknowledgement after it arrives, such as 30m, 2h, or 1d"
+        )
+        return None
+    seconds = int(wait.group(1)) * _ACK_UNITS[wait.group(2)]
+    return Acknowledge(timedelta(seconds=seconds), of, suffix)
 
 
 def _control(
-    value: Any, file_format: str, members: str | None, label: str, errors: list[str]
+    value: Any,
+    file_format: str,
+    members: str | None,
+    label: str,
+    errors: list[str],
+    *,
+    key: str = "zip",
 ) -> Control | None:
+    if value is None:
+        return Control(where="none")
     if not isinstance(value, dict):
-        errors.append(f"{label}: zip.control is required, with where: file, inline, or none")
+        errors.append(
+            f"{label}: {key}.control must be a mapping, with where: file, inline, or none"
+        )
         return None
     found = len(errors)
     unknown = sorted(set(value) - _CONTROL_KEYS)
     if unknown:
-        errors.append(f"{label}: zip.control does not take {', '.join(unknown)}")
+        errors.append(f"{label}: {key}.control does not take {', '.join(unknown)}")
     where = str(value.get("where") or "")
     if where not in CONTROL_WHERE:
-        errors.append(f"{label}: zip.control.where must be one of {', '.join(CONTROL_WHERE)}")
+        errors.append(f"{label}: {key}.control.where must be one of {', '.join(CONTROL_WHERE)}")
         return None
     next_run = str(value.get("next_run") or "proceed")
     if next_run not in NEXT_RUN:
-        errors.append(f"{label}: zip.control.next_run must be one of {', '.join(NEXT_RUN)}")
-    count = _recon_field(value.get("count"), "zip.control.count", label, errors)
-    total = _recon_field(value.get("sum"), "zip.control.sum", label, errors)
+        errors.append(f"{label}: {key}.control.next_run must be one of {', '.join(NEXT_RUN)}")
+    count = _recon_field(value.get("count"), f"{key}.control.count", label, errors)
+    total = _recon_field(value.get("sum"), f"{key}.control.sum", label, errors)
     sum_column = _optional_text(value.get("sum_column"))
     delimiter = _optional_text(value.get("delimiter"))
     if delimiter and ("'" in delimiter or len(delimiter) > 3):
-        errors.append(f"{label}: zip.control.delimiter must be a short literal")
+        errors.append(f"{label}: {key}.control.delimiter must be a short literal")
     if (total is None) != (sum_column is None):
-        errors.append(f"{label}: zip.control.sum and sum_column go together")
+        errors.append(f"{label}: {key}.control.sum and sum_column go together")
     if sum_column and not IDENTIFIER.match(sum_column):
-        errors.append(f"{label}: zip.control.sum_column must be a column name")
+        errors.append(f"{label}: {key}.control.sum_column must be a column name")
     allowed = {
         "file": {"file", "file_column", "count", "sum", "sum_column", "delimiter"},
         "inline": {"line", "count", "sum", "sum_column", "delimiter"},
         "none": set(),
     }[where]
     stray = sorted(
-        key for key in _CONTROL_KEYS - allowed - {"where", "next_run"} if value.get(key) is not None
+        name
+        for name in _CONTROL_KEYS - allowed - {"where", "next_run"}
+        if value.get(name) is not None
     )
     if stray:
-        errors.append(f"{label}: zip.control.where {where} does not take {', '.join(stray)}")
+        errors.append(f"{label}: {key}.control.where {where} does not take {', '.join(stray)}")
     pattern = None
     if where != "none" and count is None:
-        errors.append(f"{label}: zip.control.where {where} needs count")
+        errors.append(f"{label}: {key}.control.where {where} needs count")
     if where == "file":
         pattern = _name_pattern(value.get("file"), "zip.control.file", label, errors)
         if pattern and members and (TOKEN in pattern) != (TOKEN in members):
@@ -1446,12 +1558,12 @@ def _control(
                 f"{label}: {TOKEN} pairs a data file with its control file, so zip.members and "
                 "zip.control.file both have it, or neither does"
             )
-        for key, field_value in (("count", count), ("sum", total)):
+        for name, field_value in (("count", count), ("sum", total)):
             if isinstance(field_value, int):
-                errors.append(f"{label}: zip.control.{key} is a header name of the control file")
+                errors.append(f"{label}: zip.control.{name} is a header name of the control file")
     if where == "inline":
         if value.get("line") not in CONTROL_LINES:
-            errors.append(f"{label}: zip.control.line must be first or last")
+            errors.append(f"{label}: {key}.control.line must be first or last")
         if file_format not in INLINE_FORMATS:
             errors.append(
                 f"{label}: a recon line inside the file needs a line format "
@@ -1481,26 +1593,29 @@ def _check_zip(
     label: str,
     errors: list[str],
 ) -> None:
-    """What a zip table needs of the rest of the spec: an append load, a summed column it has,
-    and a zip folder that is not the folder its data files are read from."""
+    """What a zip or inbound table needs of the rest of the spec: an append load, a summed column
+    it has, and an inbound folder that is not the folder its data files are read from."""
 
+    key = zipped.key
     if dedup or load_type != "append":
         errors.append(
-            f"{label}: a zip table is an append load, so a zip can be reloaded or taken out whole"
+            f"{label}: a {key} table is an append load, so a delivery can be reloaded or taken "
+            "out whole"
         )
     if zipped.control.sum_column and zipped.control.sum_column not in columns:
         errors.append(
-            f"{label}: zip.control.sum_column '{zipped.control.sum_column}' must be a declared column"
+            f"{label}: {key}.control.sum_column '{zipped.control.sum_column}' must be a declared "
+            "column"
         )
     parts = [part for part in path.split("/") if part]
     below = "/".join(parts[4:])  # Volumes / catalog / schema / volume / ...
     if not below or below == zipped.folder or below.startswith(zipped.folder + "/"):
         errors.append(
-            f"{label}: zip.folder {zipped.folder} must not hold the files the table reads; give the "
-            "table a raw_path"
+            f"{label}: {key}.folder {zipped.folder} must not hold the files the table reads; give "
+            "the table a raw_path"
         )
     elif zipped.folder.startswith(below + "/"):
-        errors.append(f"{label}: zip.folder {zipped.folder} must not be inside raw_path {below}")
+        errors.append(f"{label}: {key}.folder {zipped.folder} must not be inside raw_path {below}")
 
 
 def _zip_document(zipped: ZipSource) -> dict[str, Any]:
@@ -1509,16 +1624,21 @@ def _zip_document(zipped: ZipSource) -> dict[str, Any]:
         _put(control, key, getattr(zipped.control, key))
     if zipped.control.next_run != "proceed":
         control["next_run"] = zipped.control.next_run
-    document: dict[str, Any] = {
-        "glob": zipped.glob,
-        "members": zipped.members,
-        "grain": zipped.grain,
-        "control": control,
-    }
+    document: dict[str, Any] = {"glob": zipped.glob}
+    if zipped.packed:
+        document["members"] = zipped.members
+    document.update(grain=zipped.grain, control=control)
     if zipped.folder != ZIP_FOLDER:
         document["folder"] = zipped.folder
     if zipped.on_fail != "continue":
         document["on_fail"] = zipped.on_fail
+    if zipped.acknowledge is not None:
+        ack: dict[str, Any] = {"wait": zipped.acknowledge.wait_text}
+        if zipped.acknowledge.of != "delivery":
+            ack["of"] = zipped.acknowledge.of
+        if zipped.acknowledge.suffix != ACK_SUFFIX:
+            ack["suffix"] = zipped.acknowledge.suffix
+        document["acknowledge"] = ack
     return document
 
 

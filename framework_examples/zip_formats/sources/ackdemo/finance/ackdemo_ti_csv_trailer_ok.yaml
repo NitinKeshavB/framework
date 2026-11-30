@@ -1,0 +1,41 @@
+# A plain csv with a trailer recon line and a .OK.
+#
+#   inbound/TI_20261101060000NZ.csv                header, rows, then T,<count>,<sum>
+#   inbound/TI_20261101060000NZ.csv.OK
+#
+# The file is copied without its trailer into <raw_path>/<grain>/ (the only case that copies);
+# the original goes to _unpacked/<grain>/. Count and amount total are checked after load.
+pipeline_id: ackdemo_ti_csv_trailer_ok
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: ti_nz/
+  format: csv
+  delimiter: ","
+  inbound:
+    glob: "TI_*NZ.csv"
+    control:                                # a plain file takes where: inline or none, never file
+      where: inline
+      line: last
+      count: 2
+      sum: 3
+      sum_column: amount
+    acknowledge:
+      wait: 2h
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: ti_nz}
+  columns:
+    - {name: txn_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

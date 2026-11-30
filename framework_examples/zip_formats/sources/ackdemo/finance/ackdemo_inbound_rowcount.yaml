@@ -1,0 +1,46 @@
+# A regular load of any file type: no companion file, no recon record. The recon is the row count.
+#
+#   inbound/ROWCOUNT_20261101.parquet          change the name and the glob with the format
+#
+# Nothing is waited for. There is no control file, no trailer, and no sum. After the load the
+# ledger recon_count is the number of rows read, and recon_actual_count is the same number.
+# Nothing can disagree, because the sender gave no figure.
+#
+# The format below is parquet. For another type, change format and the glob, and add only what
+# that type needs: delimiter for csv and delimited, fixed_columns for fixed_width, header_rows
+# and data_address for excel. json, avro, and text need nothing more. text has one column, value.
+# This is the same recon as every zipdemo_<format>_none spec, for a file that is not in a zip.
+#
+# Quarantine is set here, and it is independent of the recon and of the cue to start. A row that
+# fails a rule goes to the quarantine table; the file still loads. on_fail on a rule (or once on
+# raw_to_bronze) can instead drop, warn, or fail the file. Delete rules and quarantine when this
+# table should not quarantine.
+pipeline_id: ackdemo_inbound_rowcount
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: rowcount/
+  format: parquet                           # csv | delimited | text | fixed_width | json | parquet | avro | excel
+  inbound:
+    glob: "ROWCOUNT_*.parquet"              # no acknowledge: processing starts when the file arrives
+    control: {where: none}                  # no recon record. The rows loaded are the recon
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: rowcount}
+  columns:
+    - {name: record_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+  rules:
+    - {name: record_id_present, expression: "record_id IS NOT NULL AND length(trim(record_id)) > 0"}
+    - {name: amount_not_negative, expression: "amount >= 0"}
+
+quarantine: {schema: ackdemo_quarantine, table: rowcount_qrntn}

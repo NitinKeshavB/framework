@@ -14,8 +14,11 @@ when to use it, and what is mandatory. Do not answer from memory; the options ch
 Ask only what you cannot tell from the user's message or a sample file:
 
 1. Format: csv, delimited (`.dat` with a separator), text, fixed_width, json, parquet, avro, excel.
-2. Plain files or zip archives? If zip: where does the recon figure live (a control file per data
-   file, one manifest, a first or last line, or none)?
+2. Format, any of the eight. Then three choices that do not depend on it: where the recon figure
+   lives (a control file, the first or last row of a line format, or none, meaning the row count
+   loaded is the recon); whether bad rows are quarantined (`rules` and `on_fail`); and the cue to
+   start (a companion `.OK`, or none, meaning take the file when it arrives). Do not add `control`
+   or `acknowledge` when the sender gives neither.
 3. Should a bad row be kept aside (quarantine), dropped, only warned about, or block its file?
    Or no quarantine at all?
 4. What should happen when the sender adds a column: rescue, add_new_columns, fail, none?
@@ -27,6 +30,7 @@ Ask only what you cannot tell from the user's message or a sample file:
 | --- | --- |
 | Format x quarantine style x schema evolution | `framework_examples/format_matrix/sources/fmtdemo/finance/fmtdemo_<format>_<style>_<evolution>.yaml` |
 | Zip with a recon record | `framework_examples/zip_formats/sources/zipdemo/finance/zipdemo_<format>_<recon>.yaml` |
+| Zip or plain file with a `.OK`, or a plain file with a trailer | `framework_examples/zip_formats/sources/ackdemo/finance/`. The README table names which spec matches `of: control`, `delivery`, `data`, a custom suffix, or no companion at all |
 | A source with several tables | `framework_examples/ingestion/sources/` |
 
 Styles: `noquar`, `quarblock`, `rules_quar`, `rules_drop`, `rules_warn`, `rules_fail`, `rules_mixed`.
@@ -47,9 +51,13 @@ the columns, and the globs. Keep the example's comments: they list each option a
 - Bronze has no `NOT NULL`, no partitions, no table properties. Nullability is a rule
   (`col IS NOT NULL`); clustering is `bronze.cluster_by` (at most 4, and `_ingest_timestamp` is
   always first, so a fourth key is dropped).
-- Zip: `zip.glob` ends `.zip`; `control.where` is set; `file` needs `file` and `count`; `inline`
-  needs `line` and `count` and a line format; `sum` needs `sum_column`, a declared column; the table
-  is `append`, with its own `raw_path`.
+- Zip: `zip.glob` ends `.zip`; `control` is optional (left out, it is `where: none`); `file` needs
+  `file` and `count`; `inline` needs `line` and `count` and a line format; `sum` needs `sum_column`,
+  a declared column that is in every data file; the table is `append`, with its own `raw_path`.
+- `acknowledge` only when a companion file is sent: `wait` (`30m`, `2h`, `1d`), `of` (`delivery`,
+  `control`, `data`; a plain file is `delivery` only), `suffix` (default `.OK`). `source.inbound`
+  for a plain file: `glob` names the data file, and `control.where` is `inline` or `none`. Never set
+  `zip` and `inbound` together.
 
 ## 4. Validate, then report what you did not verify
 

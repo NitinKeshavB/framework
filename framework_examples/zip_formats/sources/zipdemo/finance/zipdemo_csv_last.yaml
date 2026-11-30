@@ -1,15 +1,12 @@
-# csv files in a zip; recon: the last line of the data file (stripped before load).
-
-spec_version: 1
-pipeline_id: zipdemo_csv_lastline_recon
+# Zip, recon on the last row, no companion file. Shown as csv: set format to delimited, text, or fixed_width. For a plain file of the same shape, copy ackdemo_finmwbnr_csv_last and drop the zip.
+pipeline_id: zipdemo_csv_last
 domain: finance
-data_domain: gl_accounting
-description: General ledger extractas zip file 
+data_domain: zip_examples
 team: finance_squad
 technical_owner: zipdemo.owner@jll.com
 layer: bronze
 job_name: zipdemo_daily
-delivery: zip_evening    
+delivery: daily
 requested_by: finance
 data:
   classification: internal
@@ -20,10 +17,10 @@ source:
   delimiter: ","                            # REQUIRED for csv and delimited. At most 3 characters, no quote
   header: true                              # optional. true (default) | false
   schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
-  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+  zip:                                      # REQUIRED for a zipped table. Needs glob and members. Append loads only
     glob: "CSV_LAST_*.zip"                  # REQUIRED. Archive name: * and ?, ends .zip, no {token}
     members: "csv_*.csv"                    # REQUIRED. Data file name in the zip: * and ?, {token} at most once
-    control:                                # REQUIRED. where says how the recon is read
+    control:                                # optional; left out = where: none. where says how the recon is read
       where: inline                         # REQUIRED. file | inline | none
       line: last                            # REQUIRED if where=inline; not allowed otherwise. first | last
       count: 2                              # REQUIRED if where=file or inline. Header name (file); field number or header (inline). field 2 of the recon line, counting from 1

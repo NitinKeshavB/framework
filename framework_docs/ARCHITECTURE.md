@@ -34,7 +34,7 @@ Each module imports only the ones listed; "on first use" means the import is ins
 | `load_catchup` | `load_metrics`, `metadata`, `pipeline_metrics`, `sqlnames`; `backfill`, `failed_files`, `load` on first use | Replays a cut-off update's event log through the same recorder and writes its rows (`framework_runs` hourly, and the job's own `park_failed_files` task) |
 | `failed_files` | `config`, `sqlnames`; `pipeline`, `backfill` on first use | Moves blocked files to `<volume>/_failed/` and backfilled files to `<volume>/_backfilled/`, and back again |
 | `backfill` | `config`, `failed_files`, `load`, `pipeline`, `pipeline_metrics`, `quality`, `sqlnames`, `volume_listing`; `metadata` on first use | Reloads chosen files of one table through the pipeline's own staging step (modes `files`, `dates`, `failed`, `rescue`), or starts a full refresh of it |
-| `zip_ingest` | `config`, `failed_files`, `sqlnames`; `pipeline_metrics`, `load_catchup` on first use | Zipped deliveries: extracts each zip into `<raw_path>/<grain>/`, pairs and reads control records, moves the zip to `_unpacked` or `_failed`, reconciles each file after the load (`block_zip`), and reprocesses a zip for backfill. Writes only `ledger_detail` rows, under a `zip-` update id |
+| `zip_ingest` | `config`, `failed_files`, `sqlnames`; `pipeline_metrics`, `load_catchup` on first use | Zipped deliveries and plain `inbound` files: waits for `.OK` acknowledgements, checks the recon sum column is present, extracts each zip (or renames each plain file) into `<raw_path>/<grain>/`, pairs and reads control records, moves the zip to `_unpacked` or `_failed`, reconciles each file after the load (`block_zip`), and reprocesses a zip for backfill. Writes only `ledger_detail` rows, under a `zip-` update id |
 | `infer_columns` | `metadata`, `registry`, `sqlnames`; `backfill` on first use | Registers the columns of a table whose spec declares none, from bronze, after a load (`source = inferred`) |
 | `expand` | `config`, `load`, `pipeline`, `pipeline_metrics`, `quality` | Writes out the Python and SQL one append table's pipeline builds, for review (`lakeflow-framework expand`); not deployed |
 | `rule_check` | `config`, `sqlnames` | Runs every quality rule on a SQL warehouse before deploy (`check:rules`) |
@@ -89,7 +89,7 @@ flowchart TD
   inbound["&lt;volume&gt;/inbound/*.zip"] --> unpack
   unpack -->|"members"| rawGrain["&lt;raw_path&gt;/&lt;grain&gt;/&lt;zip&gt;__&lt;member&gt;"]
   unpack -->|"zip + manifest"| unpacked["&lt;volume&gt;/_unpacked/&lt;grain&gt;/"]
-  unpack -->|"bad zip, missing ctl, already processed"| zipFailed["&lt;volume&gt;/_failed/&lt;grain&gt;/"]
+  unpack -->|"bad zip, missing ctl or sum column, already processed, .OK expired"| zipFailed["&lt;volume&gt;/_failed/&lt;grain&gt;/"]
   unpack -->|"one archive row per zip (zip- update)"| ledger
   unpack --> refresh
   rawGrain --> refresh

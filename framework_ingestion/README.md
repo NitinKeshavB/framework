@@ -296,9 +296,21 @@ Deploy registers each delivery's workflow, one pipeline and dataflow per table, 
 
 This bundle reads from the raw volume. It does not copy files from SFTP or SharePoint into it, so something else must, such as Lakeflow Connect, ADF, or a copy job. A `fetch` setting in `source.yaml` is rejected until that step exists. Building the Lakeflow Connect ingestions is the first item of [phase 1](../framework_docs/ROADMAP.md).
 
-## Zipped deliveries
+## Zipped deliveries and acknowledged files
 
-A table whose files arrive inside zips sets `source.zip`: the zips' name (`glob`), this table's files in a zip (`members`), and where its recon is (`control.where`: a control file, the first or last line of the file, or none). The generated job then extracts each zip into `<raw_path>/<grain>/` before the pipeline (`unpack_zips`) and checks each file's control count and sum after it (`reconcile_zips`). Every zip and file gets a `ledger_detail` row, with the recon in the `recon_*` columns. A zip is extracted once; reprocess one with backfill. The contract is in [Zipped deliveries](../framework_docs/END_TO_END.md#zipped-deliveries), and [framework_examples/zip_formats](../framework_examples/zip_formats/README.md) has a spec for every format and recon style.
+A table whose files arrive inside zips sets `source.zip`: the zips' name (`glob`) and this table's files in a zip (`members`). `control` and `acknowledge` are optional. Left out, the zip is unzipped and loaded like any other file: no recon, and no waiting for a companion file.
+
+| What the sender gives | What to set |
+| --- | --- |
+| A zip, and nothing else | `glob` and `members` only |
+| A `.ctl` (one per data file, or one manifest) or a trailer line | `control` (`where: file` or `inline`, with `count` and, when there is a total, `sum` and `sum_column`) |
+| A companion file when the delivery is complete (`X.zip.OK`, `X.ctl.OK`, or `X.csv.OK`) | `acknowledge` (`wait`, and `of: delivery`, `control`, or `data`) |
+| A plain file, not a zip, that needs the same wait or a trailer stripped | `source.inbound` instead of `zip` |
+| Any format, no recon record: the recon is the row count loaded | leave out `control` (`where: none`). `ackdemo_inbound_rowcount`, or `zipdemo_<format>_none` |
+| Any format, and a companion file is the cue to start | `acknowledge`. The recon is whatever `control` says, including row count only |
+| A line format (`csv`, `delimited`, `text`, `fixed_width`) whose recon is its first or last row, with or without a `.OK` | `control: {where: inline, line: first}` or `line: last`, and `acknowledge` only when a companion file is the cue |
+
+The generated job takes each delivery before the pipeline (`unpack_zips`) and checks each file's control count and sum after it (`reconcile_zips`). A missing `.OK` is a WARNING row each run until `wait` has passed since the delivery arrived, then a FAILED row, and the delivery moves to `_failed`. A data file that does not contain `sum_column` fails the whole delivery before anything loads. Every delivery and file gets a `ledger_detail` row, with the recon in the `recon_*` columns. A delivery is taken once; reprocess one with backfill, which does not wait for the `.OK`. The contract is in [Zipped deliveries](../framework_docs/END_TO_END.md#zipped-deliveries). [framework_examples/zip_formats](../framework_examples/zip_formats/README.md) has a spec for every format and recon, and one spec per acknowledgement and inbound combination, each with a comment on the files to put in `inbound/` and how to use it.
 
 ## Known gaps
 

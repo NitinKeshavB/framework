@@ -1,0 +1,43 @@
+# A zip whose data files each carry a trailer recon line and each have their own .OK.
+#
+#   inbound/POLICY_20261101.zip
+#     policy_01.csv                                header, rows, then the trailer T,<count>,<sum>
+#   inbound/policy_01.csv.OK                       one per data file in the zip
+#
+# The trailer is left out of the file loaded; its count and premium total are checked after load.
+pipeline_id: ackdemo_zip_data_ok
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: policy/
+  format: csv
+  delimiter: ","
+  zip:
+    glob: "POLICY_*.zip"
+    members: "policy_*.csv"
+    control:
+      where: inline                         # the recon is a line of the data file
+      line: last                            # first | last
+      count: 2                              # field 2 of the trailer, counting from 1
+      sum: 3
+      sum_column: premium                   # must be in the csv header
+    acknowledge:
+      of: data                              # <data file>.OK for every data file in the zip
+      wait: 90m
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: policy}
+  columns:
+    - {name: policy_id, type: string}
+    - {name: premium, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

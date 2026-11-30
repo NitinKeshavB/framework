@@ -22,6 +22,18 @@ Recon, after the pipeline, compares each file's control count (and sum) with wha
 read, records it on the file's ledger row, and with ``zip.on_fail: block_zip`` takes every file of
 a zip that did not reconcile out of bronze and quarantine. Any failure fails the job.
 
+A table with ``source.inbound`` instead receives plain data files there (no zip): each one is taken
+the same way, moved into ``<raw_path>/<grain>/`` under its own name, and accounted for the same way.
+
+With ``acknowledge``, a delivery is taken only once its acknowledgement file (``<name><suffix>``,
+``.OK`` unless set; named after the delivery, or each control or data file in the zip) is in the
+inbound folder too. Until ``wait`` has passed since the delivery arrived, each run records it
+``waiting`` (a WARNING row) and leaves it; after that it fails like a corrupt zip. Without
+``acknowledge`` nothing is looked for.
+
+When the recon has a ``sum_column``, every data file must have that column, or the whole delivery
+fails before any file is left in the raw path.
+
 The grain is the run's clock in UTC: ``yyyymmddhhmi``, ``yyyymmdd``, or ``yyyymm`` (see
 ``config.schedule_grain``). Every row is written to ``ledger_detail`` under an update id that
 starts with ``zip-``; the hook's rows are not touched.
@@ -38,7 +50,7 @@ import re
 import shutil
 import time
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -52,6 +64,7 @@ from lakeflow_framework.config import (
     SRC_FILE_PATH,
     TOKEN,
     UNPACKED_FOLDER,
+    Acknowledge,
     Control,
     PipelineConfig,
 )
@@ -65,6 +78,8 @@ ZIP_UPDATE = "zip-"
 ARCHIVE = "archive: "
 HELD = ARCHIVE + "held: "
 ALREADY = ARCHIVE + "already processed: "
+WAITING = ARCHIVE + "waiting: "
+ACK_MISSING = ARCHIVE + "acknowledgement missing: "
 EXTRACTED = ARCHIVE + "extracted "
 NOT_LOADED = "not loaded: "
 RECON_COLUMNS = (
@@ -172,13 +187,39 @@ def _aside(config: PipelineConfig, folder: str, grain: str, name: str) -> Path:
 
 
 def _member_target(config: PipelineConfig, grain: str, zip_name: str, member: str) -> Path:
+    if not config.zip.packed:
+        return Path(config.path.rstrip("/")) / grain / member
     return Path(config.path.rstrip("/")) / grain / f"{zip_name}{MEMBER_SEPARATOR}{member}"
 
 
-def find_zips(configs: list[PipelineConfig]) -> dict[Path, list[PipelineConfig]]:
-    """Every zip waiting in an inbound folder, with the tables whose ``zip.glob`` matches it."""
+def _is_ack(name: str, tables: Iterable[PipelineConfig]) -> bool:
+    upper = name.upper()
+    return any(
+        c.zip.acknowledge is not None and upper.endswith(c.zip.acknowledge.suffix.upper())
+        for c in tables
+    )
 
-    found: dict[Path, list[PipelineConfig]] = {}
+
+@dataclass
+class Inbound:
+    """One listing of the inbound folders: the deliveries waiting, with the tables each feeds, and
+    every name in each folder (upper case), so an acknowledgement file is a set lookup."""
+
+    deliveries: dict[Path, list[PipelineConfig]] = field(default_factory=dict)
+    names: dict[Path, dict[str, str]] = field(default_factory=dict)
+
+    def has(self, folder: Path, name: str) -> bool:
+        return name.upper() in self.names.get(folder, {})
+
+    def path(self, folder: Path, name: str) -> Path:
+        return folder / self.names[folder][name.upper()]
+
+
+def scan_inbound(configs: list[PipelineConfig]) -> Inbound:
+    """List each inbound folder once. A hidden name (``.`` or ``_``) is still being uploaded, and an
+    acknowledgement file is never a delivery."""
+
+    found = Inbound()
     folders: dict[Path, list[PipelineConfig]] = {}
     for config in configs:
         if config.zip is not None:
@@ -186,13 +227,24 @@ def find_zips(configs: list[PipelineConfig]) -> dict[Path, list[PipelineConfig]]
     for folder, tables in folders.items():
         if not folder.is_dir():
             continue
+        names: dict[str, str] = {}
         for entry in sorted(os.scandir(folder), key=lambda item: item.name):
             if not entry.is_file() or entry.name.startswith((".", "_")):
                 continue
+            names[entry.name.upper()] = entry.name
+            if _is_ack(entry.name, tables):
+                continue
             matched = [c for c in tables if fnmatch.fnmatchcase(entry.name, c.zip.glob)]
             if matched:
-                found[Path(entry.path)] = matched
+                found.deliveries[Path(entry.path)] = matched
+        found.names[folder] = names
     return found
+
+
+def find_zips(configs: list[PipelineConfig]) -> dict[Path, list[PipelineConfig]]:
+    """Every delivery waiting in an inbound folder, with the tables whose glob matches it."""
+
+    return scan_inbound(configs).deliveries
 
 
 # ------------------------------------------------------------------------------------- recon
@@ -429,16 +481,181 @@ def _plan(
     return [data[name] for name in sorted(data)], controls
 
 
-def extract(
-    config: PipelineConfig, path: Path, grain: str, *, replace: bool = False, dry_run: bool = False
-) -> list[Member]:
-    """Write this table's files from the zip at ``path`` into ``<raw_path>/<grain>/``.
+# The columns of a parquet, avro, or excel file, read from its footer or header (a Spark schema
+# read). Without one those formats are left to the recon sum.
+ColumnsOf = Callable[[str, str], list[str]]
 
-    Everything is checked before the first file is written; a failure part way removes the files
-    this call wrote. ``replace`` (a reprocess) writes over files already there. ``dry_run`` checks
-    the zip and returns the files without writing them (an inline recon is not read then).
+
+def _first_line(path: Path, skip_first: bool) -> str | None:
+    with open(path, "rb") as handle:
+        for number, line in enumerate(handle):
+            if number == 0 and skip_first:
+                continue
+            if line.strip():
+                return line.decode("utf-8-sig", errors="replace").rstrip("\r\n")
+    return None
+
+
+def _sum_column_problem(
+    config: PipelineConfig,
+    path: Path,
+    name: str,
+    *,
+    skip_first: bool = False,
+    columns_of: ColumnsOf | None = None,
+) -> str | None:
+    """Why the data file at ``path`` cannot hold ``control.sum_column``, or None when it can.
+
+    Reads one line of a line format, or the schema of a parquet or avro file: never the whole file.
     """
 
+    column = config.zip.control.sum_column
+    if not column:
+        return None
+    wanted = column.lower()
+    fmt = config.file_format
+    missing = f"recon sum column {column} is not in {name}"
+    if fmt in ("csv", "delimited"):
+        first = _first_line(path, skip_first)
+        if first is None:
+            return f"{missing}: the file is empty" if config.header else None
+        fields = _split(first, config.delimiter or ",")
+        if config.header:
+            return None if wanted in {f.strip().lower() for f in fields} else missing
+        declared = [c.name.lower() for c in config.columns]
+        position = declared.index(wanted) + 1 if wanted in declared else 0
+        if position and len(fields) < position:
+            return f"{missing}: it has {len(fields)} field(s), and {column} is field {position}"
+        return None
+    if fmt == "fixed_width":
+        first = _first_line(path, skip_first)
+        slot = next((c for c in config.fixed_columns if c.name.lower() == wanted), None)
+        if first is not None and slot is not None and len(first) < slot.start:
+            return (
+                f"{missing}: its lines are {len(first)} long, and {column} starts at {slot.start}"
+            )
+        return None
+    if fmt == "json" and not config.json_multiline:
+        first = _first_line(path, False)
+        if first is None:
+            return None
+        try:
+            record = json.loads(first)
+        except ValueError:
+            return f"{missing}: its first line is not a JSON record"
+        keys = {str(k).lower() for k in record} if isinstance(record, dict) else set()
+        return None if wanted in keys else missing
+    if fmt in ("parquet", "avro") and columns_of is not None:
+        return None if wanted in {c.lower() for c in columns_of(str(path), fmt)} else missing
+    return None
+
+
+class _ZipKind:
+    """A delivery that is a zip: its data members are written out of it."""
+
+    @staticmethod
+    def acknowledged(config: PipelineConfig, path: Path) -> list[str]:
+        """The names this zip's acknowledgement files are named after."""
+
+        ack = config.zip.acknowledge
+        if ack is None:
+            return []
+        if ack.of == "delivery":
+            return [_original_name(path.name)]
+        with _open(path) as archive:
+            infos, controls = _plan(config, archive)
+        if ack.of == "control":
+            return sorted(controls)
+        return [info.filename.rsplit("/", 1)[-1] for info in infos]
+
+    @staticmethod
+    def take(config, path, grain, *, replace, dry_run, columns_of) -> list[Member]:
+        return _extract_zip(
+            config, path, grain, replace=replace, dry_run=dry_run, columns_of=columns_of
+        )
+
+
+class _FileKind:
+    """A delivery that is one plain data file: it is moved into the raw path, or copied when an
+    inline recon line has to be left out."""
+
+    @staticmethod
+    def acknowledged(config: PipelineConfig, path: Path) -> list[str]:
+        return [_original_name(path.name)] if config.zip.acknowledge is not None else []
+
+    @staticmethod
+    def take(config, path, grain, *, replace, dry_run, columns_of) -> list[Member]:
+        name = _original_name(path.name)
+        control = config.zip.control
+        target = _member_target(config, grain, name, name)
+        if target.exists() and not replace:
+            raise _Refused(f"already processed: {target}")
+        member = Member(name, str(target), control.where)
+        if control.where == "inline":
+            member.recon_source = f"{control.line} line"
+        problem = _sum_column_problem(
+            config,
+            path,
+            name,
+            skip_first=control.where == "inline" and control.line == "first",
+            columns_of=columns_of,
+        )
+        if problem:
+            raise _Refused(problem)
+        if dry_run:
+            return [member]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if control.where != "inline":
+                os.replace(path, target)
+                return [member]
+            partial = target.with_name(f".{target.name}.part")
+            try:
+                with open(path, "rb") as source, open(partial, "wb") as out:
+                    line, header = _copy(source, out, control.line)
+                _inline(config, member, line, header)
+                os.replace(partial, target)
+            finally:
+                partial.unlink(missing_ok=True)
+        except OSError as error:
+            raise _Refused(f"could not write {target}: {error}", where="inbound") from None
+        return [member]
+
+
+def _kind(config: PipelineConfig) -> _ZipKind | _FileKind:
+    return _ZipKind() if config.zip.packed else _FileKind()
+
+
+def extract(
+    config: PipelineConfig,
+    path: Path,
+    grain: str,
+    *,
+    replace: bool = False,
+    dry_run: bool = False,
+    columns_of: ColumnsOf | None = None,
+) -> list[Member]:
+    """Take this table's files from the delivery at ``path`` into ``<raw_path>/<grain>/``.
+
+    Everything is checked before a file is left there; a failure part way removes the files this
+    call wrote. ``replace`` (a reprocess) writes over files already there. ``dry_run`` checks the
+    delivery and returns the files without writing them (an inline recon is not read then).
+    """
+
+    return _kind(config).take(
+        config, path, grain, replace=replace, dry_run=dry_run, columns_of=columns_of
+    )
+
+
+def _extract_zip(
+    config: PipelineConfig,
+    path: Path,
+    grain: str,
+    *,
+    replace: bool,
+    dry_run: bool,
+    columns_of: ColumnsOf | None,
+) -> list[Member]:
     zip_name = path.name
     control = config.zip.control
     with _open(path) as archive:
@@ -471,6 +688,11 @@ def extract(
                 written.append(Path(member.path))
                 if skip:
                     _inline(config, member, line, header)
+                problem = _sum_column_problem(
+                    config, Path(member.path), member.member, columns_of=columns_of
+                )
+                if problem:
+                    raise _Refused(problem)
         except (_Refused, zipfile.BadZipFile, EOFError, OSError) as error:
             for done in written:
                 done.unlink(missing_ok=True)
@@ -493,8 +715,8 @@ def zip_history(
     """For each table and zip name: whether the zip was ever extracted, and its latest status.
 
     Read from the archive rows (``archive:`` messages under a ``zip-`` update), hot and archived, so
-    a zip name is never extracted twice. A ``held`` or ``already processed`` row says nothing about
-    the zip it names and is left out.
+    a zip name is never extracted twice. A ``held``, ``already processed``, or ``waiting`` row says
+    nothing about the zip it names and is left out.
     """
 
     if not pipeline_ids:
@@ -503,7 +725,8 @@ def zip_history(
     listed = ", ".join(sql_string(pid) for pid in sorted(pipeline_ids))
     where = (
         f"dataflow IN ({listed}) AND update_id LIKE '{ZIP_UPDATE}%' AND error_message LIKE 'archive:%' "
-        f"AND error_message NOT LIKE '{HELD}%' AND error_message NOT LIKE '{ALREADY}%'"
+        f"AND error_message NOT LIKE '{HELD}%' AND error_message NOT LIKE '{ALREADY}%' "
+        f"AND error_message NOT LIKE '{WAITING}%'"
     )
     columns = "dataflow, src_file_name, status, error_message, recorded_at"
     rows = _rows(
@@ -544,12 +767,15 @@ def unpack_zip(
     *,
     grain: str | None = None,
     replace: bool = False,
+    inbound: Inbound | None = None,
+    columns_of: ColumnsOf | None = None,
 ) -> list[Outcome]:
-    """Take one zip for every table it feeds: all of them, or none."""
+    """Take one delivery for every table it feeds: all of them, or none."""
 
     name = _original_name(path.name)
     stamp = grain or grain_stamp(tables[0], now)
     first = tables[0]
+    acks: list[Path] = []
 
     def outcome(
         config: PipelineConfig, status: str, message: str, where: str, members=()
@@ -578,10 +804,37 @@ def unpack_zip(
             _move(path, target)
             message = f"{ALREADY}{name} was extracted before; reload it with backfill"
             return [outcome(c, "FAILED", message, str(target)) for c in tables]
+        missing, acks = _acknowledgements(path, tables, inbound)
+        if missing:
+            arrived = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+            wait = min(c.zip.acknowledge.wait for c in tables if c.zip.acknowledge is not None)
+            deadline = arrived + wait
+            listed = ", ".join(missing)
+            if now <= deadline:
+                message = (
+                    f"{WAITING}{listed} not arrived; the delivery fails after "
+                    f"{deadline:%Y-%m-%d %H:%M} UTC"
+                )
+                return [outcome(c, "WARNING", message, str(path)) for c in tables]
+            target = _aside(first, FAILED_FOLDER, stamp, path.name)
+            _move(path, target)
+            for ack in acks:
+                _move(ack, _aside(first, FAILED_FOLDER, stamp, ack.name))
+            message = (
+                f"{ACK_MISSING}{listed} did not arrive within "
+                f"{_wait_text(wait)} of the delivery ({arrived:%Y-%m-%d %H:%M} UTC)"
+            )
+            return [outcome(c, "FAILED", message, str(target)) for c in tables]
+    if not first.zip.packed and len(tables) > 1:
+        names = ", ".join(c.pipeline_id for c in tables)
+        message = f"{ARCHIVE}{name} matches more than one inbound table ({names}); left in place"
+        return [outcome(c, "FAILED", message, str(path)) for c in tables]
     extracted: dict[str, list[Member]] = {}
     try:
         for config in tables:
-            extracted[config.pipeline_id] = extract(config, path, stamp, replace=replace)
+            extracted[config.pipeline_id] = extract(
+                config, path, stamp, replace=replace, columns_of=columns_of
+            )
     except _Refused as refused:
         for members in extracted.values():
             for member in members:
@@ -591,6 +844,8 @@ def unpack_zip(
             return [outcome(c, "FAILED", message, str(path)) for c in tables]
         target = _aside(first, FAILED_FOLDER, stamp, path.name)
         _move(path, target)
+        for ack in acks:
+            _move(ack, _aside(first, FAILED_FOLDER, stamp, ack.name))
         rows = []
         for config in tables:
             row = outcome(config, "FAILED", ARCHIVE + str(refused), str(target))
@@ -606,20 +861,67 @@ def unpack_zip(
         "unpacked_at": now.astimezone(UTC).isoformat(),
         "tables": {pid: [asdict(m) for m in members] for pid, members in extracted.items()},
     }
-    if target != path:
+    if acks:
+        manifest["acknowledged_by"] = [ack.name for ack in acks]
+    if target != path and path.exists():  # a plain file moved into the raw path leaves nothing
         _move(path, target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for ack in acks:
+        _move(ack, _aside(first, UNPACKED_FOLDER, stamp, ack.name))
     _write_json(manifest_path(target), manifest)
     return [
         outcome(
             config,
             "PROCESSED",
             f"{EXTRACTED}{len(extracted[config.pipeline_id])} file(s) into "
-            f"{Path(config.path.rstrip('/')) / stamp}",
+            f"{Path(config.path.rstrip('/')) / stamp}"
+            + (f"; acknowledged by {', '.join(a.name for a in acks)}" if acks else ""),
             str(target),
             extracted[config.pipeline_id],
         )
         for config in tables
     ]
+
+
+def _acknowledgements(
+    path: Path, tables: list[PipelineConfig], inbound: Inbound | None
+) -> tuple[list[str], list[Path]]:
+    """The acknowledgement files this delivery still lacks, and the ones already there.
+
+    A zip that cannot be read is not waited for: its extract fails it with the reason.
+    """
+
+    folder = path.parent
+    if inbound is None:
+        inbound = Inbound(names={folder: _listing(folder)})
+    missing: list[str] = []
+    present: list[Path] = []
+    for config in tables:
+        ack = config.zip.acknowledge
+        if ack is None:
+            continue
+        try:
+            names = _kind(config).acknowledged(config, path)
+        except _Refused:
+            return [], present
+        for wanted in (f"{n}{ack.suffix}" for n in names):
+            if inbound.has(folder, wanted):
+                found = inbound.path(folder, wanted)
+                if found not in present:
+                    present.append(found)
+            elif wanted not in missing:
+                missing.append(wanted)
+    return missing, present
+
+
+def _listing(folder: Path) -> dict[str, str]:
+    if not folder.is_dir():
+        return {}
+    return {e.name.upper(): e.name for e in os.scandir(folder) if e.is_file()}
+
+
+def _wait_text(wait: timedelta) -> str:
+    return Acknowledge(wait).wait_text
 
 
 def _held_by(
@@ -679,14 +981,17 @@ def unpack_zips(
 
     now = now or datetime.now(UTC)
     zipped = [c for c in configs if c.zip is not None]
-    waiting = find_zips(zipped)
-    if not waiting:
-        log.info("unpack: no zip waiting")
+    inbound = scan_inbound(zipped)
+    if not inbound.deliveries:
+        log.info("unpack: no delivery waiting")
         return []
     history = zip_history(spark, catalog, [c.pipeline_id for c in zipped])
+    columns_of = spark_columns(spark)
     outcomes: list[Outcome] = []
-    for path, tables in waiting.items():
-        outcomes.extend(unpack_zip(path, tables, now, history))
+    for path, tables in inbound.deliveries.items():
+        outcomes.extend(
+            unpack_zip(path, tables, now, history, inbound=inbound, columns_of=columns_of)
+        )
     by_id = {c.pipeline_id: c for c in zipped}
     write_rows(
         spark,
@@ -699,6 +1004,12 @@ def unpack_zips(
     if failed and not any(o.status != "FAILED" for o in outcomes):
         raise ZipFailure(_summary(failed))
     return outcomes
+
+
+def spark_columns(spark: Any) -> ColumnsOf:
+    """Read a parquet or avro file's columns from its footer or header, not its rows."""
+
+    return lambda path, fmt: list(spark.read.format(fmt).load(path).columns)
 
 
 def _summary(failed: list[Outcome]) -> str:
@@ -1042,6 +1353,18 @@ def is_zip_item(item: str) -> bool:
     return item.lower().endswith(".zip")
 
 
+def is_delivery_item(config: PipelineConfig, item: str) -> bool:
+    """Whether a backfill item names a delivery to take again rather than a file to reload."""
+
+    if config.zip is None:
+        return False
+    if config.zip.packed:
+        return is_zip_item(item)
+    if item.startswith("/") and plain_path(item).startswith(plain_path(config.path.rstrip("/"))):
+        return False
+    return fnmatch.fnmatchcase(_original_name(Path(item).name), config.zip.glob)
+
+
 def find_archive(config: PipelineConfig, item: str) -> tuple[Path, str | None]:
     """Where the zip a backfill names is, and the grain it was processed in (None: not yet).
 
@@ -1119,7 +1442,7 @@ def prepare_backfill(
     """
 
     now = now or datetime.now(UTC)
-    items = [item for item in files if is_zip_item(item)]
+    items = [item for item in files if is_delivery_item(config, item)]
     if mode == "failed" and not files:
         history = zip_history(spark, catalog, [config.pipeline_id])
         items = sorted(
@@ -1171,7 +1494,7 @@ def prepare_backfill(
             for plan in plans
         ]
         write_rows(spark, catalog, rows)
-    reloaded = [item for item in files if not is_zip_item(item)]
+    reloaded = [item for item in files if not is_delivery_item(config, item)]
     reloaded += [m.path for plan in plans for m in plan.members]
     return tuple(dict.fromkeys(reloaded)), plans
 

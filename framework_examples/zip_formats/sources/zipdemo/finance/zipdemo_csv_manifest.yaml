@@ -1,4 +1,4 @@
-# csv files in a zip; recon: one control file in the zip, with a row per data file (file_column).
+# Zip, one manifest control file with a row per data file. Shown as csv: set format to any of the eight. Quarantine is rules on this spec; on_fail block_zip takes the whole zip out.
 pipeline_id: zipdemo_csv_manifest
 domain: finance
 data_domain: zip_examples
@@ -17,11 +17,11 @@ source:
   delimiter: ","                            # REQUIRED for csv and delimited. At most 3 characters, no quote
   header: true                              # optional. true (default) | false
   schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
-  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+  zip:                                      # REQUIRED for a zipped table. Needs glob and members. Append loads only
     glob: "CSV_MANIFEST_*.zip"              # REQUIRED. Archive name: * and ?, ends .zip, no {token}
     members: "csv_*.csv"                    # REQUIRED. Data file name in the zip: * and ?, {token} at most once
     on_fail: block_zip                      # optional. continue (default) | block_zip. one failed file takes the whole zip out
-    control:                                # REQUIRED. where says how the recon is read
+    control:                                # optional; left out = where: none. where says how the recon is read
       where: file                           # REQUIRED. file | inline | none
       file: "csv_manifest.ctl"              # REQUIRED if where=file; not allowed otherwise. {token} pairs it with its data file
       file_column: FILE_NAME                # needed when one control file covers several data files (a row per file). ties each control row to its data file

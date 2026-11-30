@@ -1,0 +1,48 @@
+# A plain csv with no extension, a trailer recon row, and a .OK of the same name.
+#
+#   inbound/finmwbnr.20260425.160032           header, data rows, then the recon row T,<count>,<sum>
+#   inbound/finmwbnr.20260425.160032.OK        empty. The sender writes it when the csv is complete
+#
+# The name has no .csv. The format is the spec's, not the name's. The glob is the date and time
+# (8 digits, 6 digits), so the .OK is not a second data file. Copy this and set the stem to the
+# sender's (finmwbnr). The trailer is left out of the file that loads. Count and the amount total
+# are checked after the load. Without the .OK the file waits, then fails, as any acknowledgement.
+#
+# Copy this for delimited, text, or fixed_width too: change format, and delimiter or fixed_columns.
+# line: first is ackdemo_finmwbnr_csv_first. Delete acknowledge when no companion file is sent.
+# json, parquet, avro, and excel have no recon row: use ackdemo_inbound_rowcount or a control file.
+pipeline_id: ackdemo_finmwbnr_csv_last
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: finmwbnr_csv_last/
+  format: csv                               # csv or delimited. The file name need not say which
+  delimiter: ","
+  header: true                              # the first data row is the header; the recon row is not
+  inbound:
+    glob: "finmwbnr_csv_last.????????.??????"  # finmwbnr.20260425.160032. Change the stem when you copy
+    control:
+      where: inline
+      line: last                            # last | first
+      count: 2                              # field 2 of the recon row, counting from 1
+      sum: 3
+      sum_column: amount                    # must be a header of the csv, and a declared column
+    acknowledge:
+      wait: 2h                              # finmwbnr.20260425.160032.OK
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: finmwbnr_csv_last}
+  columns:
+    - {name: policy_no, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

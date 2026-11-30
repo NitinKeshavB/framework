@@ -15,11 +15,11 @@ source:
   raw_path: parquet_manifest/               # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
   format: parquet                           # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
-  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+  zip:                                      # REQUIRED for a zipped table. Needs glob and members. Append loads only
     glob: "PARQUET_MANIFEST_*.zip"          # REQUIRED. Archive name: * and ?, ends .zip, no {token}
     members: "parquet_*.parquet"            # REQUIRED. Data file name in the zip: * and ?, {token} at most once
     on_fail: block_zip                      # optional. continue (default) | block_zip. one failed file takes the whole zip out
-    control:                                # REQUIRED. where says how the recon is read
+    control:                                # optional; left out = where: none. where says how the recon is read
       where: file                           # REQUIRED. file | inline | none
       file: "parquet_manifest.ctl"          # REQUIRED if where=file; not allowed otherwise. {token} pairs it with its data file
       file_column: FILE_NAME                # needed when one control file covers several data files (a row per file). ties each control row to its data file

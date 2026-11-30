@@ -1,0 +1,44 @@
+# Same delivery as the finmwbnr csv, as a delimited file whose first row is the recon.
+#
+#   inbound/finmwbnr_delimited_first.20260425.160032
+#     T|<count>|<sum>                        left out of the file that loads
+#     policy_no|amount
+#     data rows
+#   inbound/finmwbnr_delimited_first.20260425.160032.OK
+#
+# On a copy for this sender, set glob to finmwbnr.????????.??????, format: delimited, and line: first.
+pipeline_id: ackdemo_finmwbnr_delimited_first
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: finmwbnr_delimited_first/
+  format: delimited
+  delimiter: "|"
+  header: true
+  inbound:
+    glob: "finmwbnr_delimited_first.????????.??????"
+    control:
+      where: inline
+      line: first
+      count: 2
+      sum: 3
+      sum_column: amount
+    acknowledge:
+      wait: 2h
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: finmwbnr_delimited_first}
+  columns:
+    - {name: policy_no, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

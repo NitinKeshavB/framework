@@ -1,0 +1,17 @@
+source_system: ackdemo
+domain: finance
+owner: ackdemo.owner@jll.com
+kind: sftp_files
+
+# Zips, plain files, and their .OK companions all land in <volume>/inbound/. The job takes a
+# delivery once its .OK files are there, waits (a WARNING row each run) until acknowledge.wait has
+# passed since the delivery arrived, and then fails it to _failed/.
+raw_volume:
+  schema: ackdemo_raw
+  volume: landing
+
+# Every 30 minutes: a missing .OK is noticed, and expired, on time even when nothing else arrives.
+# More than one run a day gives every table the yyyymmddhhmi grain folder.
+deliveries:
+  half_hourly:
+    schedule: "0 0/30 * * * ?"

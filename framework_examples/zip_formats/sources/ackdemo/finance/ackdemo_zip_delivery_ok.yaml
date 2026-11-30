@@ -1,0 +1,37 @@
+# A zip of csv files with no recon, acknowledged as a whole by <zip name>.OK.
+#
+#   inbound/CLAIMS_20261101.zip
+#     claims_nsw.csv, claims_vic.csv, ...          every member is loaded, no recon
+#   inbound/CLAIMS_20261101.zip.OK                 (or .ok: matched in any case)
+#
+# Without the .OK the zip waits up to a day from its arrival, then fails.
+pipeline_id: ackdemo_zip_delivery_ok
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: claims/
+  format: csv
+  delimiter: ","
+  zip:
+    glob: "CLAIMS_*.zip"
+    members: "claims_*.csv"
+    # no control: the rows loaded are the figure (where: none)
+    acknowledge:
+      wait: 1d                              # of: delivery is the default: CLAIMS_<...>.zip.OK
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: claims}
+  columns:
+    - {name: claim_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

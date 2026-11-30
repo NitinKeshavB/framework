@@ -18,11 +18,11 @@ source:
     - {name: record_id, start: 1, length: 6}
     - {name: amount, start: 7, length: 10}
   schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
-  zip:                                      # REQUIRED for a zipped table. Needs glob, members, control. Append loads only
+  zip:                                      # REQUIRED for a zipped table. Needs glob and members. Append loads only
     glob: "FIXED_WIDTH_MANIFEST_*.zip"      # REQUIRED. Archive name: * and ?, ends .zip, no {token}
     members: "fixed_width_*.txt"            # REQUIRED. Data file name in the zip: * and ?, {token} at most once
     on_fail: block_zip                      # optional. continue (default) | block_zip. one failed file takes the whole zip out
-    control:                                # REQUIRED. where says how the recon is read
+    control:                                # optional; left out = where: none. where says how the recon is read
       where: file                           # REQUIRED. file | inline | none
       file: "fixed_width_manifest.ctl"      # REQUIRED if where=file; not allowed otherwise. {token} pairs it with its data file
       file_column: FILE_NAME                # needed when one control file covers several data files (a row per file). ties each control row to its data file

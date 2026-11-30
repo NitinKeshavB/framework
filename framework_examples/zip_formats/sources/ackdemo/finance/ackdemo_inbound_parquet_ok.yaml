@@ -1,0 +1,37 @@
+# Any file type, a .ok as the cue to start, and no recon record. The recon is the row count.
+#
+#   inbound/RISK_20261101.parquet
+#   inbound/RISK_20261101.parquet.ok       processing starts when this arrives, not when the data file does
+#
+# Parquet, avro, json, and excel have no row to hold a recon figure. Leave control off (where none)
+# and the ledger recon_count is the rows loaded. Change format for another type. A line format
+# (csv, delimited, text, fixed_width) can instead put the figure on the first or last row: see the
+# finmwbnr specs. Quarantine, if you want it, is a rules block, as in ackdemo_inbound_rowcount.
+pipeline_id: ackdemo_inbound_parquet_ok
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: risk/
+  format: parquet
+  inbound:
+    glob: "RISK_*.parquet"
+    acknowledge:
+      wait: 30m
+      suffix: .ok                           # matched in any case anyway; written as the sender writes it
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: risk}
+  columns:
+    - {name: risk_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

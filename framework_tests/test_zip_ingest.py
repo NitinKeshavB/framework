@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -924,6 +925,10 @@ def test_the_sample_deliveries_unpack_with_their_recon(tmp_path, volume):
         .replace('"abs_{token}.ctl"', '"ABS_BCAB_GRP_PRD_{token}.ctl"')
     )
     abs_table = _local(_table(tmp_path / "a", source), volume)
+    control = dataclasses.replace(abs_table.zip.control, sum_column="TWBTRG")
+    abs_table = dataclasses.replace(
+        abs_table, zip=dataclasses.replace(abs_table.zip, control=control)
+    )
     ctl = SAMPLES / "ABS_BCAB_GRP_PRD_260427_01730.ctl"
     path = _zip(
         volume / "inbound",
@@ -948,3 +953,254 @@ def test_the_sample_deliveries_unpack_with_their_recon(tmp_path, volume):
     assert member.recon_count == 10 and member.recon_line.startswith("CLUB MARINE")
     assert written == raw[: raw.rindex(b"CLUB MARINE")]  # every byte but the trailer, BOM kept
     assert len(written.splitlines()) == 11  # the header and the ten rows the trailer counts
+
+
+# ------------------------------------------------------------------- acknowledgement and inbound
+
+GRAIN = "202611011805"
+BARE_ZIP = '  format: csv\n  zip:\n    glob: "cm_*.zip"\n    members: "cm_*.csv"\n'
+TI_FILE = '  format: csv\n  inbound:\n    glob: "TI_*AU.csv"\n'
+TI_CSV = "thing_id,amount\nA001,1.00\nA002,2.00\n"
+
+
+def _acked(source: str, block: str) -> str:
+    """The source with an acknowledge block under its zip or inbound key."""
+
+    key = "  inbound:\n" if "  inbound:\n" in source else "  zip:\n"
+    head, tail = source.split(key)
+    first, rest = tail.split("\n", 1)
+    return f"{head}{key}{first}\n{block}{rest}"
+
+
+def _arrived(path: Path, ago: timedelta) -> Path:
+    stamp = (NOW - ago).timestamp()
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def test_a_zip_with_no_control_and_no_acknowledge_loads_as_a_regular_delivery(tmp_path, volume):
+    config = _local(_table(tmp_path, BARE_ZIP), volume)
+    path = _zip(volume / "inbound", "cm_1.zip", {"cm_1.csv": TI_CSV, "cm_2.csv": TI_CSV})
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert config.zip.control.where == "none" and config.zip.acknowledge is None
+    assert outcome.status == "PROCESSED" and len(outcome.members) == 2
+    assert "acknowledged" not in outcome.message
+
+
+@pytest.mark.parametrize(
+    ("of", "source", "members", "ack"),
+    [
+        ("delivery", ABS_ZIP, {"abs_01730.dat": ABS_DAT, "abs_01730.ctl": ABS_CTL}, "abs_1.zip.OK"),
+        (
+            "control",
+            ABS_ZIP,
+            {"abs_01730.dat": ABS_DAT, "abs_01730.ctl": ABS_CTL},
+            "abs_01730.ctl.OK",
+        ),
+        ("data", BARE_ZIP, {"cm_1.csv": TI_CSV}, "cm_1.csv.OK"),
+    ],
+)
+def test_a_delivery_waits_for_its_acknowledgement_then_moves_with_it(
+    tmp_path, volume, of, source, members, ack
+):
+    spec = _acked(source, f"    acknowledge: {{wait: 2h, of: {of}}}\n")
+    config = _local(_table(tmp_path, spec), volume)
+    name = "abs_1.zip" if source is ABS_ZIP else "cm_1.zip"
+    path = _arrived(_zip(volume / "inbound", name, members), timedelta(minutes=10))
+
+    (waiting,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert waiting.status == "WARNING" and waiting.message.startswith(zip_ingest.WAITING)
+    assert ack in waiting.message and "2026-11-01 19:55 UTC" in waiting.message
+    assert path.is_file() and not (volume / "things").exists()
+
+    (volume / "inbound" / ack.replace(".OK", ".ok")).write_text("")  # any case
+    (taken,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert taken.status == "PROCESSED" and f"acknowledged by {ack.replace('.OK', '.ok')}" in (
+        taken.message
+    )
+    assert (volume / "_unpacked" / GRAIN / ack.replace(".OK", ".ok")).is_file()
+    manifest = zip_ingest.read_manifest(taken.path)
+    assert manifest["acknowledged_by"] == [ack.replace(".OK", ".ok")]
+
+
+def test_an_acknowledgement_that_never_comes_fails_the_delivery_after_the_wait(tmp_path, volume):
+    spec = _acked(ABS_ZIP, "    acknowledge: {wait: 2h}\n")
+    config = _local(_table(tmp_path, spec), volume)
+    members = {"abs_01730.dat": ABS_DAT, "abs_01730.ctl": ABS_CTL}
+    path = _arrived(_zip(volume / "inbound", "abs_1.zip", members), timedelta(hours=3))
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert outcome.status == "FAILED" and outcome.message.startswith(zip_ingest.ACK_MISSING)
+    assert "abs_1.zip.OK did not arrive within 2h" in outcome.message
+    assert (volume / "_failed" / GRAIN / "abs_1.zip").is_file() and not path.exists()
+    assert not (volume / "things").exists()
+
+
+def test_a_waiting_delivery_neither_fails_the_task_nor_counts_as_seen(tmp_path, volume):
+    spec = _acked(ABS_ZIP, "    acknowledge: {wait: 1d}\n")
+    config = _local(_table(tmp_path, spec), volume)
+    members = {"abs_01730.dat": ABS_DAT, "abs_01730.ctl": ABS_CTL}
+    _arrived(_zip(volume / "inbound", "abs_1.zip", members), timedelta(hours=1))
+    spark = _Spark()
+
+    (outcome,) = zip_ingest.unpack_zips(spark, "framework_dev", [config], run_id="42", now=NOW)
+
+    assert outcome.status == "WARNING"
+    assert _appended(spark)[0]["status"] == "WARNING"
+    assert any(f"NOT LIKE '{zip_ingest.WAITING}%'" in sql for sql in spark.sql_seen)
+
+
+def test_an_acknowledgement_file_is_never_a_delivery(tmp_path, volume):
+    spec = _acked(TI_FILE.replace('"TI_*AU.csv"', '"TI_*"'), "    acknowledge: {wait: 2h}\n")
+    config = _local(_table(tmp_path, spec), volume)
+    (volume / "inbound" / "TI_1AU.csv").write_text(TI_CSV)
+    (volume / "inbound" / "TI_1AU.csv.OK").write_text("")
+
+    found = zip_ingest.scan_inbound([config])
+
+    assert [p.name for p in found.deliveries] == ["TI_1AU.csv"]
+    assert found.has(volume / "inbound", "ti_1au.csv.ok")
+
+
+def test_a_missing_sum_column_fails_the_delivery_and_writes_nothing(tmp_path, volume):
+    config = _local(_table(tmp_path, ABS_ZIP), volume)
+    dat = ABS_DAT.replace("amount", "total")
+    path = _zip(volume / "inbound", "abs_1.zip", {"abs_01730.dat": dat, "abs_01730.ctl": ABS_CTL})
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert outcome.status == "FAILED"
+    assert "recon sum column amount is not in abs_01730.dat" in outcome.message
+    assert not list((volume / "things").rglob("*.dat"))
+    assert (volume / "_failed" / GRAIN / "abs_1.zip").is_file()
+
+
+@pytest.mark.parametrize(
+    ("fmt", "first", "problem"),
+    [
+        ("csv", "id,AMOUNT\n", False),
+        ("csv", "id,total\n", True),
+        ("json", '{"id": 1, "amount": 2}\n', False),
+        ("json", '{"id": 1}\n', True),
+        ("json", "not json\n", True),
+    ],
+)
+def test_the_sum_column_is_found_from_the_first_line_only(tmp_path, fmt, first, problem):
+    config = _table(tmp_path, ABS_ZIP)
+    config = dataclasses.replace(config, file_format=fmt, delimiter=",")
+    data = tmp_path / "data"
+    data.write_text(first + "x" * 10_000)
+
+    found = zip_ingest._sum_column_problem(config, data, "data")
+
+    assert bool(found) is problem
+
+
+def test_a_columnar_file_is_checked_from_its_schema(tmp_path):
+    config = dataclasses.replace(_table(tmp_path, ABS_ZIP), file_format="parquet")
+    data = tmp_path / "x.parquet"
+    data.write_bytes(b"PAR1")
+
+    assert (
+        zip_ingest._sum_column_problem(config, data, "x", columns_of=lambda p, f: ["AMOUNT"])
+        is None
+    )
+    assert "not in x" in zip_ingest._sum_column_problem(
+        config, data, "x", columns_of=lambda p, f: ["id"]
+    )
+    assert zip_ingest._sum_column_problem(config, data, "x") is None  # nothing to read it with
+
+
+def test_a_plain_inbound_file_is_moved_into_its_grain_without_a_copy(tmp_path, volume):
+    spec = _acked(TI_FILE, "    acknowledge: {wait: 2h}\n")
+    config = _local(_table(tmp_path, spec), volume)
+    path = volume / "inbound" / "TI_20261101180000AU.csv"
+    path.write_text(TI_CSV)
+    _arrived(path, timedelta(minutes=5))
+    (volume / "inbound" / "TI_20261101180000AU.csv.OK").write_text("")
+    inode = path.stat().st_ino
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    written = volume / "things" / GRAIN / "TI_20261101180000AU.csv"
+    assert outcome.status == "PROCESSED" and written.read_text() == TI_CSV
+    assert written.stat().st_ino == inode and not path.exists()
+    assert config.path_glob == "TI_*AU.csv"
+    manifest = zip_ingest.read_manifest(outcome.path)
+    assert manifest["tables"][config.pipeline_id][0]["path"] == str(written)
+    assert (volume / "_unpacked" / GRAIN / "TI_20261101180000AU.csv.OK").is_file()
+    assert not list((volume / "inbound").iterdir())
+
+
+def test_a_plain_inbound_file_with_a_trailer_is_copied_without_it(tmp_path, volume):
+    spec = (
+        TI_FILE + "    control: {where: inline, line: last, count: 3, sum: 4, sum_column: amount}\n"
+    )
+    config = _local(_table(tmp_path, spec), volume)
+    path = volume / "inbound" / "TI_1AU.csv"
+    path.write_text(TI_CSV + "T,x,2,3.00\n")
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    (member,) = outcome.members
+    assert outcome.status == "PROCESSED" and (member.recon_count, member.recon_sum) == (2, "3.00")
+    assert Path(member.path).read_text() == TI_CSV
+    assert (volume / "_unpacked" / GRAIN / "TI_1AU.csv").is_file()
+
+
+def test_a_plain_file_two_inbound_tables_match_is_left_in_place(tmp_path, volume):
+    first = _local(_table(tmp_path / "a", TI_FILE), volume)
+    second = dataclasses.replace(first, pipeline_id="files_other")
+    path = volume / "inbound" / "TI_1AU.csv"
+    path.write_text(TI_CSV)
+
+    outcomes = zip_ingest.unpack_zip(path, [first, second], NOW, {})
+
+    assert {o.status for o in outcomes} == {"FAILED"} and path.is_file()
+    assert "more than one inbound table" in outcomes[0].message
+
+
+def test_a_backfill_names_a_delivery_by_its_inbound_pattern(tmp_path, volume):
+    plain = _local(_table(tmp_path / "p", TI_FILE), volume)
+    packed = _local(_table(tmp_path / "z", ABS_ZIP), volume)
+
+    assert zip_ingest.is_delivery_item(plain, "TI_1AU.csv")
+    assert not zip_ingest.is_delivery_item(plain, f"{plain.path}{GRAIN}/TI_1AU.csv")
+    assert not zip_ingest.is_delivery_item(plain, "other.csv")
+    assert zip_ingest.is_delivery_item(packed, "abs_1.zip")
+    assert not zip_ingest.is_delivery_item(packed, "abs_1.dat")
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (TI_FILE + '  zip:\n    glob: "a_*.zip"\n    members: "a.csv"\n', "not both"),
+        (TI_FILE.replace("TI_*AU.csv", "TI_*.zip"), "inbound.glob"),
+        (TI_FILE + '    control: {where: file, file: "x.ctl", count: C}\n', "where file"),
+        (_acked(BARE_ZIP, "    acknowledge: {wait: 2h, of: control}\n"), "of control"),
+        (_acked(TI_FILE, "    acknowledge: {wait: 2h, of: data}\n"), "of"),
+        (_acked(BARE_ZIP, "    acknowledge: {wait: soon}\n"), "wait"),
+        (_acked(BARE_ZIP, "    acknowledge: {wait: 0h}\n"), "wait"),
+        (_acked(BARE_ZIP, "    acknowledge: {wait: 2h, suffix: OK}\n"), "suffix"),
+        (_acked(BARE_ZIP, "    acknowledge: {wait: 2h, when: later}\n"), "when"),
+    ],
+)
+def test_an_acknowledgement_or_inbound_spec_that_cannot_work_is_refused(tmp_path, source, message):
+    with pytest.raises(ConfigValidationError, match=message):
+        _table(tmp_path, source)
+
+
+def test_an_acknowledge_block_survives_the_round_trip(tmp_path):
+    spec = _acked(TI_FILE, "    acknowledge: {wait: 90m, suffix: .done}\n")
+    config = _table(tmp_path, spec)
+
+    assert config.zip.key == "inbound" and not config.zip.packed
+    assert config.zip.acknowledge.wait == timedelta(minutes=90)
+    document = config.canonical()["source_to_raw"]["source"]["inbound"]
+    assert document["acknowledge"] == {"wait": "90m", "suffix": ".done"}
+    assert "members" not in document

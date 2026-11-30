@@ -9,7 +9,7 @@ flowchart LR
   gen --> real["Move pattern into framework_ingestion"]
 ```
 
-[zip_formats](zip_formats/README.md) holds one spec per file format (csv, delimited, text, fixed width, json, parquet, avro, excel) and recon style for files that arrive inside zips: a control file per data file, one manifest control file, the first or last line of the file, or none. It is not deployed; `framework_tests/test_zip_examples.py` validates, generates and unpacks every one.
+[zip_formats](zip_formats/README.md) holds one spec per file format (csv, delimited, text, fixed width, json, parquet, avro, excel) and recon style for files that arrive inside zips: a control file per data file, one manifest control file, the first or last line of the file, or none. Its `ackdemo` source adds one spec per acknowledgement and plain-file combination: a `.ctl.OK` beside a zip, a `.OK` for the zip or for each data file, a custom suffix, a zip with neither, and plain files (`TI_*.csv`, fixed width, parquet) with and without a `.OK` or a trailer. Each spec's opening comment shows the files that land in `inbound/` and how to use it. It is not deployed; `framework_tests/test_zip_examples.py` validates, generates and unpacks every one.
 
 Platform flow and kinds: [Lucidchart](https://lucid.app/lucidchart/4713f75e-9ce7-407b-a31c-5444a17b9ec9/edit) · [root README](../README.md).
 

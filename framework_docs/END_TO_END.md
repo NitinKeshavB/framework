@@ -140,6 +140,30 @@ source:
 
 - **Where each file goes.** `unpack_zips` writes each member to `<raw_path>/<grain>/<zip>__<member>`, to a hidden name first and renamed when complete. The zip moves to `<volume>/_unpacked/<grain>/` with `<zip>.json`, which holds each file's recon. The grain is the run's clock in UTC: `yyyymmddhhmi` for a delivery that runs more than once a day or on file arrival, `yyyymmdd` for one that runs daily, and `yyyymm` for one that runs monthly. The table reads only `*__<members>`, so a control file is never loaded. A delivery of only zip tables watches the zip folder, so the files it extracts do not start the job again.
 - **What fails a zip before the pipeline.** A corrupt, truncated, or encrypted zip, or one that holds a zip, fails. So do a missing control file (`recon file missing: <name>`), a control file with no data file, several control rows that `control.file_column` does not tie to files, and a count or sum that is not a number. Nothing from that zip is written, for any table, and it moves to `<volume>/_failed/<grain>/`. A zip whose name was extracted before is never extracted again (`already processed`): reload it with backfill.
+- **The sum column must be there.** With `control.sum`, a data file without `sum_column` (looked for in the header line, the declared position, the first json record, or the parquet/avro schema) fails the whole delivery before anything is written: `recon sum column <name> is not in <file>`.
+
+Which combination to copy is in [zip_formats](../framework_examples/zip_formats/README.md#acknowledgement-files-and-plain-inbound-files). Each spec there opens with the files that land in `inbound/` and how to use it:
+
+| Sender gives | Spec |
+| --- | --- |
+| Zip, a `.ctl` per data file, and a `.ctl.OK` beside the zip; the sum is `TWBTRG` | `ackdemo_bpc_ctl_ok` |
+| Zip, no recon, one `<zip>.OK` | `ackdemo_zip_delivery_ok` |
+| Zip, a trailer line, and one `.OK` per data file | `ackdemo_zip_data_ok` |
+| Zip, one manifest `.ctl`, acknowledged by `<zip>.done` | `ackdemo_zip_manifest_done` |
+| Zip, no control file and no companion | `ackdemo_zip_regular` |
+| Plain `TI_*AU.csv` and `TI_*AU.csv.OK` | `ackdemo_ti_csv_ok` |
+| Plain csv, a trailer line, and a `.OK` | `ackdemo_ti_csv_trailer_ok` |
+| Plain fixed-width file, a header recon line, no companion | `ackdemo_inbound_fixed_first` |
+| Plain parquet and a `.ok` | `ackdemo_inbound_parquet_ok` |
+| Any format, no recon record and no companion: the recon is the row count. Quarantine is the rules on the same spec | `ackdemo_inbound_rowcount` (parquet; change `format`) |
+| Plain csv, no recon record and no companion | `ackdemo_inbound_regular` |
+| Plain csv with no extension, recon on the last row, and `<file>.OK` (`finmwbnr.20260425.160032`) | `ackdemo_finmwbnr_csv_last` |
+| The same, recon on the first row | `ackdemo_finmwbnr_csv_first` |
+| The same as a delimited file, recon on the last row | `ackdemo_finmwbnr_delimited_last` |
+| The same as a delimited file, recon on the first row | `ackdemo_finmwbnr_delimited_first` |
+
+- **Acknowledgement files.** `zip.acknowledge` (or `inbound.acknowledge`) makes the job wait for a companion file in the same folder: `<delivery>.OK` (`of: delivery`, the default), `<control file>.OK` for every control file in the zip (`of: control`), or `<data file>.OK` for every member (`of: data`); `suffix` changes `.OK`, matched in any case. While one is missing and less than `wait` (`30m`, `2h`, `1d`) has passed since the delivery arrived (its upload time), each run writes a WARNING row `archive: waiting: <names> not arrived; the delivery fails after <deadline> UTC` and leaves the delivery in place; waiting rows are not taken as the delivery having been seen. After `wait`, the row is FAILED `archive: acknowledgement missing: ...` and the delivery moves to `_failed/<grain>/`. A delivery taken moves with its `.OK` files and its row ends `acknowledged by <names>`. A backfill does not wait. With no `acknowledge` nothing waits, and with no `control` the zip loads with `where: none`.
+- **Plain files with the same checks.** `source.inbound` takes plain files (no zip) from the inbound folder: `glob` names the files, and `control` (`inline` or `none`) and `acknowledge` work as for a zip. A file is renamed into `<raw_path>/<grain>/<file name>`, not copied (copied only when an inline line is left out), and recorded like a zip, with its manifest at `_unpacked/<grain>/<file name>.json`. A file two inbound tables match is refused and left in place.
 - **`control.where`.** `file`: a control file in the zip, with a header. `inline`: the `first` or `last` line of the data file (csv, delimited, text, or fixed width), which is left out of the file written; `count` and `sum` are a field number from 1, or a header name. `none`: the rows loaded are the recon.
 - **`next_run`.** `proceed` takes the next zips as usual. `hold` takes no other zip for that table while a zip's latest row is FAILED. The others stay in the zip folder with `held: waiting for <zip>`, and the job fails until the failed zip is reloaded and reconciles.
 - **`on_fail`.** `continue` keeps the files that reconciled. `block_zip` takes every file of a zip with any failed file out of bronze and quarantine and records each one FAILED.

@@ -1,0 +1,33 @@
+# A regular csv load: no control file and no companion file. The recon is the row count loaded.
+#
+#   inbound/BROKER_20261101.csv
+#
+# Nothing is waited for. There is no recon record and no sum. The ledger recon_count is the number
+# of rows read. Use ackdemo_inbound_rowcount for the same load as parquet (or any other format)
+# with quarantine rules. Add control or acknowledge only when the sender gives them.
+pipeline_id: ackdemo_inbound_regular
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: broker_plain/
+  format: csv
+  delimiter: ","
+  inbound:
+    glob: "BROKER_*.csv"                    # the data file's name. No control, no acknowledge
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: broker_plain}
+  columns:
+    - {name: broker_id, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

@@ -1,0 +1,44 @@
+# Same delivery as the finmwbnr csv, as a delimited file: no extension, a trailer recon row, and a .OK.
+#
+#   inbound/finmwbnr_delimited_last.20260425.160032
+#     policy_no|amount
+#     data rows
+#     T|<count>|<sum>
+#   inbound/finmwbnr_delimited_last.20260425.160032.OK
+#
+# On a copy for this sender, set glob to finmwbnr.????????.??????, format: delimited, and line: last.
+pipeline_id: ackdemo_finmwbnr_delimited_last
+domain: finance
+data_domain: ack_examples
+team: finance_squad
+technical_owner: ackdemo.owner@jll.com
+layer: bronze
+job_name: ackdemo_half_hourly
+delivery: half_hourly
+requested_by: finance
+data:
+  classification: internal
+
+source:
+  raw_path: finmwbnr_delimited_last/
+  format: delimited
+  delimiter: "|"
+  header: true
+  inbound:
+    glob: "finmwbnr_delimited_last.????????.??????"
+    control:
+      where: inline
+      line: last
+      count: 2
+      sum: 3
+      sum_column: amount
+    acknowledge:
+      wait: 2h
+
+raw_to_bronze:
+  bronze: {schema: ackdemo_bronze, table: finmwbnr_delimited_last}
+  columns:
+    - {name: policy_no, type: string}
+    - {name: amount, type: "decimal(18,2)"}
+
+quarantine: {schema: ackdemo_quarantine}

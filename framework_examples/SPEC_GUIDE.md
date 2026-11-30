@@ -174,8 +174,8 @@ There are two kinds of pattern, and they are not the same language.
 
 ### File-name patterns (globs, not regex)
 
-Used by `source.path_glob`, `zip.glob`, `zip.members`, `zip.control.file`, and a control file's
-`file_column` values.
+Used by `source.path_glob`, `zip.glob`, `zip.members`, `inbound.glob`, `zip.control.file`, and a
+control file's `file_column` values.
 
 | You write | Means | Accepted? |
 | --- | --- | --- |
@@ -258,7 +258,11 @@ a `raw_path`, and `raw_path` must not be (or be inside) the zip `folder`.
 | `folder` | optional, `inbound` | a volume folder, not starting `_` | Zips land elsewhere |
 | `on_fail` | optional, `continue` | `continue` `block_zip` | `continue`: other members load. `block_zip`: one bad member takes the whole zip out |
 | `grain` | optional; default is set from the delivery's schedule | `day` `minute` `month` | The date folder: `yyyymmdd`, `yyyymmddhhmi`, `yyyymm`. Set it only to override the schedule |
-| `control` | **required** | block below | Always |
+| `control` | optional, `{where: none}` | block below | The sender gives a recon figure. Left out, every member just loads |
+| `acknowledge` | optional, none | block in [Acknowledgement files](#acknowledgement-files-ok) | The sender sends a companion `.OK` when the delivery is complete |
+
+Nothing beyond `glob` and `members` is needed: a zip with no `control` and no `acknowledge` is
+unzipped and loaded like any other file, with no recon and no waiting.
 
 ### Where to put the zips: the volume layout
 
@@ -344,6 +348,92 @@ header line (3), or nothing (4). Parquet, avro, json and excel cannot carry a li
 A declared control file that is missing fails the whole zip before anything loads. A recon count or
 sum that does not match fails that file; with `block_zip` it fails every file of the zip.
 
+**The sum column must be in the data file.** With `sum`, every data file must carry `sum_column`
+(for example `TWBTRG`, a `NUM(15,2)` amount). It is looked for in the header line (csv, delimited
+with a header; any case), at its declared position (headerless delimited, fixed_width), in the first
+record (json), or in the file's schema (parquet, avro). If any file lacks it the whole delivery is
+FAILED with `recon sum column <name> is not in <file>`, moved to `_failed/<grain>/`, and nothing of
+it loads. Only the first line (or the schema) is read, so the check costs nothing on large files.
+
+### Acknowledgement files (`.OK`)
+
+Some senders write a companion file once a delivery is complete: `TI_20261101060000AU.csv.OK` beside
+the csv, or `BCAB_GRP_PRD_260427_01730.ctl.OK` beside `BPC_GRP_260427_0600_1.ZIP` for the `.ctl`
+inside it. Add `acknowledge` and the delivery is taken only once its `.OK` files are in the same
+folder. Leave it out and nothing waits.
+
+| `acknowledge` field | Mandatory? | Values / default | Meaning |
+| --- | --- | --- | --- |
+| `wait` | **required** | `30m` `2h` `1d` (s, m, h, d) | How long after the delivery arrived (its upload time) the `.OK` may come |
+| `of` | optional, `delivery` | `delivery` `control` `data` | `delivery`: `<zip or file name>.OK`. `control`: one per control file in the zip (needs `control.where: file`). `data`: one per data file in the zip |
+| `suffix` | optional, `.OK` | starts with `.`, at most 10 characters | The companion's extension. Matched in any case (`.ok`, `.OK`) |
+
+Each run, for each delivery:
+
+- **all `.OK` files there:** the delivery is taken as usual; the `.OK` files move with it to
+  `_unpacked/<grain>/` (or `_failed/<grain>/`), and the ledger row says `acknowledged by ...`.
+- **one missing, inside `wait`:** nothing is taken; a WARNING row `archive: waiting: X.OK not arrived;
+  the delivery fails after <deadline> UTC` is written, and the delivery stays in `inbound/`.
+- **one missing, past `wait`:** a FAILED row `archive: acknowledgement missing: X.OK did not arrive
+  within 2h of the delivery (...)`; the delivery moves to `_failed/<grain>/`. Reload it with a backfill
+  once the sender confirms it.
+
+The `.OK` never loads and is never itself a delivery. A backfill takes a delivery without waiting.
+Expiry is judged when the job runs: with a `file_arrival` trigger the `.OK` arriving starts a run,
+but a `.OK` that never comes is only failed by the next run, so give a delivery that must expire on
+time a `schedule`.
+
+```yaml
+# BPC zip: the .ctl inside has its own .OK beside the zip, and a sum over TWBTRG
+zip:
+  glob: "BPC_GRP_*.ZIP"
+  members: "BCAB_GRP_PRD_{token}.dat"
+  control: {where: file, file: "BCAB_GRP_PRD_{token}.ctl", count: RECCOUNT, sum: RECSUM, sum_column: TWBTRG, delimiter: "|"}
+  acknowledge: {wait: 2h, of: control}       # BCAB_GRP_PRD_<token>.ctl.OK
+```
+
+### `source.inbound`: plain files with the same checks
+
+A plain (not zipped) file that needs an acknowledgement or a trailer stripped uses `inbound`
+instead of `zip`, with the same `folder`, `grain`, `on_fail`, `control` and `acknowledge`. The
+job moves the file into `<raw_path>/<grain>/<file name>` (a rename, no copy; a copy only when an
+inline line is left out) and records it like a zip. `glob` names the data files (no `.zip`, no
+`{token}`); there is no `members`, and `control.where` is `inline` or `none` (a plain file carries
+no control file). A file that two inbound tables match is refused, so it is never lost.
+
+```yaml
+# TI csv: wait for TI_<stamp>AU.csv.OK, then load it as is
+source:
+  raw_path: ti/
+  format: csv
+  delimiter: ","
+  inbound:
+    glob: "TI_*AU.csv"
+    acknowledge: {wait: 2h}
+```
+
+A plain file a table reads directly from `raw_path`, with no `inbound` block, is loaded as before.
+Its ledger count is `rows_read`. It has no `recon_*` columns: those are written for a `zip` or
+`inbound` delivery.
+
+Four choices, set independently, for any format (`csv`, `delimited`, `text`, `fixed_width`, `json`,
+`parquet`, `avro`, `excel`):
+
+| Choice | Set | Left out |
+| --- | --- | --- |
+| What is in the file | `format`, and that format's own fields | — |
+| How recon is done | `control`: `file` (a control file in a zip), `inline` (first or last row; line formats only), or `none` | `where: none`. The rows loaded are the recon: `recon_count` is the row count, and there is no sum and no recon record |
+| Quarantine | `rules`, and `quarantine` to name the table. `on_fail` as in section 5 | No quarantine |
+| Cue to start | `acknowledge` | The delivery is taken on the run that finds it |
+
+`finmwbnr.20260425.160032` and `finmwbnr.20260425.160032.OK` is one sender's shape of the cue plus
+a recon row. The name has no extension; `format` says what is inside. A recon row is only for
+`csv`, `delimited`, `text`, and `fixed_width` (`ackdemo_finmwbnr_*`; change `format` for text or
+fixed width). When that row is first, the header is the next row. `json`, `parquet`, `avro`, and
+`excel` have no recon row: use `where: none` (row count) or a control file in a zip. The `.OK` cue
+is the same for every format. `ackdemo_inbound_rowcount` is a regular load of any type: no cue, no
+recon record, row-count recon, and quarantine rules.
+
 ## 7. Database tables (`kind: database`)
 
 Data comes through a foreign catalog (Lakehouse Federation), so there is no raw layer and no file.
@@ -409,6 +499,14 @@ Checklist for a new kind or option:
 | `{token} pairs a data file ...` | `{token}` in only one of `members`, `control.file` | both or neither |
 | `a zip table picks its files with zip.members, not path_glob` | | remove `path_glob` |
 | `a zip table is an append load` | `scd1`, `scd2`, `dedup` | use `append` |
+| `set zip ... or inbound ..., not both` | both blocks set | keep one |
+| `inbound.glob names the data files` | a `.zip` name or `{token}` under `inbound` | name the data file; zips use `source.zip` |
+| `inbound.control.where file needs a zip` | a control file beside a plain file | use `inline` or `none`, or make it a zip |
+| `acknowledge.of must be one of` | | `delivery`, `control`, or `data` |
+| `inbound.acknowledge.of is delivery` | `of: control` or `data` on a plain file | the file is the delivery; drop `of` |
+| `acknowledge.of control needs ... where file` | no control file in the zip | set `control.where: file`, or acknowledge the zip |
+| `acknowledge.suffix is a file name ending` | no leading `.`, or longer than 10 | `.OK`, `.done` |
+| `acknowledge.wait is how long` | `wait` missing, `0`, or not like `2h` | `30m`, `2h`, `1d` |
 
 ## After the table is live: reload, rescue, failed files
 
