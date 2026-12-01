@@ -30,6 +30,8 @@ source:
     #   folder: where zips land (default inbound; not starting _)
     #   grain: day | minute | month (default from the delivery schedule)
     #   on_fail: continue | block_zip (default continue)
+    #   acknowledge: {wait: 2h}  # optional. <zip name>.OK beside the zip, any case. Omit and nothing waits
+    # Names match in any case. A count or sum is checked before the file is placed for the pipeline.
     control:                                # optional; left out = where: none. where says how the recon is read
       where: inline                         # REQUIRED. file | inline | none
       line: last                            # REQUIRED if where=inline; not allowed otherwise. first | last

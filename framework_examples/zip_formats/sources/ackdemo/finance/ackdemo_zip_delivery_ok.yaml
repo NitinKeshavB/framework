@@ -33,10 +33,9 @@ source:                                     # REQUIRED. The files: format and it
     members: "claims_*.csv"                 # REQUIRED. Data file name in the zip: * and ?, {token} at most once to pair a control file
     # no control: the rows loaded are the figure (where: none)
     acknowledge:                            # optional. Wait for a companion file <name>.OK before taking the delivery. Left out = nothing waits
-      wait: 1d                              # REQUIRED. How long to wait from arrival, then FAILED: <n>s|m|h|d, n > 0 (30m, 2h, 1d). of: delivery is the default: CLAIMS_<...>.zip.OK
+      wait: 1d                              # REQUIRED. How long to wait from arrival, then FAILED: <n>s|m|h|d, n > 0 (30m, 2h, 1d). Companion is CLAIMS_<...>.zip.OK
       # optional, not set here:
-      #   of: delivery (default) | control | data
-      #   suffix: the companion file's ending (default .OK)
+      #   suffix: the companion file's ending (default .OK), matched in any case
     # optional, not set here:
     #   folder: where deliveries land (default inbound; not starting _)
     #   grain: day | minute | month (default from the delivery schedule)

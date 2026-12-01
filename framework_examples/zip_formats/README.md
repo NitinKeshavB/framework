@@ -40,9 +40,9 @@ A second source system, `ackdemo` (`sources/ackdemo/finance/`), shows the `ackno
 
 | Spec | Delivery | Recon | Acknowledged by |
 | --- | --- | --- | --- |
-| `ackdemo_bpc_ctl_ok` | zip `BPC_GRP_*.ZIP` | `.ctl` per `.dat`, count and sum of `TWBTRG` | `<ctl>.OK` per control file (`of: control`) |
+| `ackdemo_bpc_ctl_ok` | zip `BPC_GRP_*.ZIP` | `.ctl` per `.dat`, count and sum of `TWBTRG` | `<zip name>.OK` beside the zip |
 | `ackdemo_zip_delivery_ok` | zip, csv members | none | `<zip>.OK` (`of: delivery`, the default) |
-| `ackdemo_zip_data_ok` | zip, csv members | trailer line | `<data file>.OK` per member (`of: data`) |
+| `ackdemo_zip_data_ok` | zip, csv members | trailer line, checked before the file is placed | `<zip name>.OK` beside the zip |
 | `ackdemo_zip_manifest_done` | zip, json members | one manifest `.ctl` | `<zip>.done` (`suffix: .done`) |
 | `ackdemo_zip_regular` | zip | none | nothing: a regular delivery |
 | `ackdemo_ti_csv_ok` | plain `TI_*AU.csv` | none | `<file>.OK` |

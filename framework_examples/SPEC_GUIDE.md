@@ -346,7 +346,11 @@ Choose by what the sender gives you: a separate `.ctl` per file (1), one manifes
 header line (3), or nothing (4). Parquet, avro, json and excel cannot carry a line, so they use 1, 2 or 4.
 
 A declared control file that is missing fails the whole zip before anything loads. A recon count or
-sum that does not match fails that file; with `block_zip` it fails every file of the zip.
+sum that does not match is checked before the file is placed for the pipeline, so nothing is written
+to the table. The delivery moves to `_failed/<grain>/` and both `load_ledger` and `ledger_detail`
+record FAILED with the control figure and the file figure. Zip, member, and control-file names match
+in any case. A sum column declared `string` is cast to decimal for that sum only and is still written
+as text.
 
 **The sum column must be in the data file.** With `sum`, every data file must carry `sum_column`
 (for example `TWBTRG`, a `NUM(15,2)` amount). It is looked for in the header line (csv, delimited
@@ -357,16 +361,16 @@ it loads. Only the first line (or the schema) is read, so the check costs nothin
 
 ### Acknowledgement files (`.OK`)
 
-Some senders write a companion file once a delivery is complete: `TI_20261101060000AU.csv.OK` beside
-the csv, or `BCAB_GRP_PRD_260427_01730.ctl.OK` beside `BPC_GRP_260427_0600_1.ZIP` for the `.ctl`
-inside it. Add `acknowledge` and the delivery is taken only once its `.OK` files are in the same
-folder. Leave it out and nothing waits.
+Some senders write a companion file once a delivery is complete. A zip waits for `<zip name>.OK`
+beside the zip (`BPC_GRP_260427_060000_1.ZIP.OK`). A plain file waits for `<file name>.OK`
+(`TI_20261101060000AU.csv.OK`). The `.OK` is never inside the zip and is never named after a
+control file. Add `acknowledge` and the delivery is taken only once that file is in the same
+folder. Leave it out and nothing waits. A backfill does not wait.
 
 | `acknowledge` field | Mandatory? | Values / default | Meaning |
 | --- | --- | --- | --- |
 | `wait` | **required** | `30m` `2h` `1d` (s, m, h, d) | How long after the delivery arrived (its upload time) the `.OK` may come |
-| `of` | optional, `delivery` | `delivery` `control` `data` | `delivery`: `<zip or file name>.OK`. `control`: one per control file in the zip (needs `control.where: file`). `data`: one per data file in the zip |
-| `suffix` | optional, `.OK` | starts with `.`, at most 10 characters | The companion's extension. Matched in any case (`.ok`, `.OK`) |
+| `suffix` | optional, `.OK` | starts with `.`, at most 10 characters | Added to the delivery's own name. Matched in any case (`.ok`, `.OK`) |
 
 Each run, for each delivery:
 
@@ -384,12 +388,12 @@ but a `.OK` that never comes is only failed by the next run, so give a delivery 
 time a `schedule`.
 
 ```yaml
-# BPC zip: the .ctl inside has its own .OK beside the zip, and a sum over TWBTRG
+# BPC zip: <zip name>.OK beside the zip, and a sum over TWBTRG checked before the file is placed
 zip:
-  glob: "BPC_GRP_*.ZIP"
-  members: "BCAB_GRP_PRD_{token}.dat"
+  glob: "BPC_GRP_*.ZIP"                      # any case
+  members: "BCAB_GRP_PRD_{token}.dat"        # {token} is the unknown stamp shared with the .ctl
   control: {where: file, file: "BCAB_GRP_PRD_{token}.ctl", count: RECCOUNT, sum: RECSUM, sum_column: TWBTRG, delimiter: "|"}
-  acknowledge: {wait: 2h, of: control}       # BCAB_GRP_PRD_<token>.ctl.OK
+  acknowledge: {wait: 2h}                    # BPC_GRP_<stamp>.ZIP.OK
 ```
 
 ### `source.inbound`: plain files with the same checks
@@ -502,9 +506,7 @@ Checklist for a new kind or option:
 | `set zip ... or inbound ..., not both` | both blocks set | keep one |
 | `inbound.glob names the data files` | a `.zip` name or `{token}` under `inbound` | name the data file; zips use `source.zip` |
 | `inbound.control.where file needs a zip` | a control file beside a plain file | use `inline` or `none`, or make it a zip |
-| `acknowledge.of must be one of` | | `delivery`, `control`, or `data` |
-| `inbound.acknowledge.of is delivery` | `of: control` or `data` on a plain file | the file is the delivery; drop `of` |
-| `acknowledge.of control needs ... where file` | no control file in the zip | set `control.where: file`, or acknowledge the zip |
+| `acknowledge does not take of` | `of: control` or `of: data` | drop `of`; the companion is `<zip name>.OK` or `<file name>.OK` |
 | `acknowledge.suffix is a file name ending` | no leading `.`, or longer than 10 | `.OK`, `.done` |
 | `acknowledge.wait is how long` | `wait` missing, `0`, or not like `2h` | `30m`, `2h`, `1d` |
 

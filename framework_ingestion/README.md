@@ -304,7 +304,7 @@ A table whose files arrive inside zips sets `source.zip`: the zips' name (`glob`
 | --- | --- |
 | A zip, and nothing else | `glob` and `members` only |
 | A `.ctl` (one per data file, or one manifest) or a trailer line | `control` (`where: file` or `inline`, with `count` and, when there is a total, `sum` and `sum_column`) |
-| A companion file when the delivery is complete (`X.zip.OK`, `X.ctl.OK`, or `X.csv.OK`) | `acknowledge` (`wait`, and `of: delivery`, `control`, or `data`) |
+| A companion file when the delivery is complete (`<zip name>.OK` or `<data file>.OK`) | `acknowledge` (`wait`; the companion is the delivery's own name) |
 | A plain file, not a zip, that needs the same wait or a trailer stripped | `source.inbound` instead of `zip` |
 | Any format, no recon record: the recon is the row count loaded | leave out `control` (`where: none`). `ackdemo_inbound_rowcount`, or `zipdemo_<format>_none` |
 | Any format, and a companion file is the cue to start | `acknowledge`. The recon is whatever `control` says, including row count only |

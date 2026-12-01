@@ -159,7 +159,7 @@ ACK_DELIVERIES = {
             "BCAB_GRP_PRD_260427_01730.dat": "SALES_UNIT|PRODUCT_CODE|TWBTRG\nV1|P1|10.25\nV2|P2|20.25\n",
             "BCAB_GRP_PRD_260427_01730.ctl": "FS|RECSUM|RECCOUNT\n0710|30.50|2\n",
         },
-        ["BCAB_GRP_PRD_260427_01730.ctl.OK"],
+        ["BPC_GRP_260427_060000_1.ZIP.OK"],
     ),
     "ackdemo_zip_delivery_ok": (
         "CLAIMS_20261101.zip",
@@ -172,7 +172,7 @@ ACK_DELIVERIES = {
     "ackdemo_zip_data_ok": (
         "POLICY_20261101.zip",
         {"policy_01.csv": "policy_id,premium\nP1,1.50\nP2,2.50\nT,2,4.00\n"},
-        ["policy_01.csv.OK"],
+        ["POLICY_20261101.zip.OK"],
     ),
     "ackdemo_zip_manifest_done": (
         "LEDGER_20261101.zip",

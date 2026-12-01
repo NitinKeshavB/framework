@@ -1,14 +1,24 @@
-# BPC zip with a .ctl per data file, and a .OK for each .ctl beside the zip.
+# BPC zip with a .ctl per data file. The green signal is the zip's own .OK, beside the zip.
 #
-#   inbound/BPC_GRP_260427_060000_1.ZIP            the delivery
-#     BCAB_GRP_PRD_260427_01730.dat                data, | delimited, header with TWBTRG
+#   inbound/BPC_GRP_260427_060000_1.ZIP            the delivery (name matched in any case)
+#     BCAB_GRP_PRD_260427_01730.dat                data. {token} is the unknown stamp, not a fixed value
 #     BCAB_GRP_PRD_260427_01730.ctl                FS|DLV_DATE|DLV_NO|P_DLV_NO|RECSUM|RECCOUNT
-#   inbound/BCAB_GRP_PRD_260427_01730.ctl.OK       the sender's "complete" signal (empty file)
+#   inbound/BPC_GRP_260427_060000_1.ZIP.OK         the sender's "complete" signal (empty). Never inside the zip
 #
-# Taken only when every .ctl in the zip has its .ctl.OK. Until then each run writes a WARNING
-# (archive: waiting: ...). 2h after the zip arrived without it: FAILED (archive: acknowledgement
-# missing: ...) and the zip goes to _failed/. The row count must equal RECCOUNT and the sum of
-# TWBTRG must equal RECSUM; a .dat without a TWBTRG column fails the whole zip before anything loads.
+# How to use the options on a zip:
+#   acknowledge set     wait for <zip name>.OK. WARNING until wait, then FAILED and the zip goes to _failed/
+#   acknowledge omitted load as soon as the zip is there. A backfill never waits for .OK
+#   control.where file  one control file per data file, paired by {token}. Count and sum are checked
+#                       before the data file is placed for the pipeline. A miss loads nothing
+#   control.where none  no sender figure. The recon recorded later is the row count
+#   sum_column string   the values are cast to decimal for the sum only; the column is still written as text
+#   names               zip, member, and control-file patterns match in any case
+#   rules, on_fail, schema_evolution, quarantine
+#                       the same keys as a normal table (see abs_tax.yaml). Default quarantine table is
+#                       <bronze table>_qrntn. on_fail is quarantine | drop | warn | fail
+#
+# RECCOUNT must equal the data rows and RECSUM the sum of TWBTRG. A .dat without TWBTRG fails the
+# whole zip before anything is written.
 pipeline_id: ackdemo_bpc_ctl_ok             # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
 domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
 data_domain: ack_examples                   # REQUIRED. Identifier
@@ -33,7 +43,7 @@ source:                                     # REQUIRED. The files: format and it
   #   file_events: true | false (default false)
   #   infer_schema: typed | strings (only with no declared columns)
   zip:                                      # optional. Each delivery is a zip. Needs glob and members; also control, acknowledge, folder, grain, on_fail. Not with inbound
-    glob: "BPC_GRP_*.ZIP"                   # REQUIRED. The zip's name; matched in its case
+    glob: "BPC_GRP_*.ZIP"                   # REQUIRED. The zip's name; matched in any case
     members: "BCAB_GRP_PRD_{token}.dat"     # REQUIRED. {token} pairs each .dat with its .ctl
     control:                                # optional. Here: one control file per data file
       where: file                           # REQUIRED within control. file | inline | none
@@ -45,11 +55,10 @@ source:                                     # REQUIRED. The files: format and it
       # optional, not set here:
       #   file_column: control header holding the data file name
       #   next_run: proceed | hold (default proceed)
-    acknowledge:                            # optional. Leave out and nothing waits
-      of: control                           # optional. delivery (default) | control | data. inbound takes delivery only; control needs control.where file. one <control file>.OK per .ctl in the zip
+    acknowledge:                            # optional. Leave out and nothing waits. A zip waits for <zip name>.OK only
       wait: 2h                              # REQUIRED. From the zip's arrival: 30m | 2h | 1d
       # optional, not set here:
-      #   suffix: the companion file's ending (default .OK)
+      #   suffix: the companion file's ending (default .OK), matched in any case
     # optional, not set here:
     #   folder: where deliveries land (default inbound; not starting _)
     #   grain: day | minute | month (default from the delivery schedule)

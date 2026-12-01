@@ -25,11 +25,17 @@ a zip that did not reconcile out of bronze and quarantine. Any failure fails the
 A table with ``source.inbound`` instead receives plain data files there (no zip): each one is taken
 the same way, moved into ``<raw_path>/<grain>/`` under its own name, and accounted for the same way.
 
-With ``acknowledge``, a delivery is taken only once its acknowledgement file (``<name><suffix>``,
-``.OK`` unless set; named after the delivery, or each control or data file in the zip) is in the
-inbound folder too. Until ``wait`` has passed since the delivery arrived, each run records it
-``waiting`` (a WARNING row) and leaves it; after that it fails like a corrupt zip. Without
-``acknowledge`` nothing is looked for.
+With ``acknowledge``, a delivery is taken only once its own acknowledgement file is beside it:
+``<zip name>.OK`` for a zip, or ``<data file name>.OK`` for a plain file (``.OK`` unless ``suffix``
+is set; any case). It is never inside the zip and never named after a control file. Until ``wait``
+has passed since the delivery arrived, each run records it ``waiting`` (a WARNING row) and leaves
+it; after that it fails like a corrupt zip. Without ``acknowledge`` nothing is looked for. A
+backfill does not wait.
+
+A control count or sum is checked before the file is renamed into the raw path. A miss leaves
+nothing for the pipeline, moves the delivery to ``_failed``, and records FAILED on ``load_ledger``
+and ``ledger_detail``. A string sum column is cast to decimal for that check only. Zip, member,
+and control-file names match in any case.
 
 When the recon has a ``sum_column``, every data file must have that column, or the whole delivery
 fails before any file is left in the raw path.
@@ -114,10 +120,24 @@ class ZipFailure(RuntimeError):
 class _Refused(Exception):
     """This zip cannot be taken; ``where`` is ``failed`` (moved aside) or ``inbound`` (left)."""
 
-    def __init__(self, message: str, *, where: str = "failed", source: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        where: str = "failed",
+        source: str | None = None,
+        recon_count: int | None = None,
+        recon_sum: str | None = None,
+        actual_count: int | None = None,
+        actual_sum: str | None = None,
+    ):
         super().__init__(message)
         self.where = where
         self.source = source
+        self.recon_count = recon_count
+        self.recon_sum = recon_sum
+        self.actual_count = actual_count
+        self.actual_sum = actual_sum
 
 
 @dataclass
@@ -146,6 +166,10 @@ class Outcome:
     members: list[Member] = field(default_factory=list)
     recon_where: str | None = None
     recon_source: str | None = None
+    recon_count: int | None = None
+    recon_sum: str | None = None
+    recon_actual_count: int | None = None
+    recon_actual_sum: str | None = None
 
 
 # --------------------------------------------------------------------------------------- names
@@ -155,14 +179,23 @@ def grain_stamp(config: PipelineConfig, now: datetime) -> str:
     return now.astimezone(UTC).strftime(GRAIN_FORMAT[config.zip.grain])
 
 
+def _match(name: str, pattern: str) -> bool:
+    """A file name against a glob, in any case. ``{token}`` is not special here."""
+
+    return fnmatch.fnmatchcase(name.casefold(), pattern.casefold())
+
+
 def _pattern(glob: str) -> re.Pattern[str]:
-    """``glob`` as a regex; ``{token}`` becomes a group, so two names can be paired on it."""
+    """``glob`` as a regex; ``{token}`` becomes a group, so two names can be paired on it.
+
+    The match ignores case. The captured token keeps the case of the name it came from.
+    """
 
     head, token, tail = glob.partition(TOKEN)
     body = fnmatch.translate(head)[4:-3]
     if token:
         body += "(?P<token>.+?)" + fnmatch.translate(tail)[4:-3]
-    return re.compile(f"(?s:{body})\\Z")
+    return re.compile(f"(?s:{body})\\Z", re.IGNORECASE)
 
 
 def _token(glob: str, name: str) -> str | None:
@@ -234,7 +267,7 @@ def scan_inbound(configs: list[PipelineConfig]) -> Inbound:
             names[entry.name.upper()] = entry.name
             if _is_ack(entry.name, tables):
                 continue
-            matched = [c for c in tables if fnmatch.fnmatchcase(entry.name, c.zip.glob)]
+            matched = [c for c in tables if _match(entry.name, c.zip.glob)]
             if matched:
                 found.deliveries[Path(entry.path)] = matched
         found.names[folder] = names
@@ -331,7 +364,11 @@ def _pair_controls(
         tokens = {name: _token(control.file, name) for name in controls}
         for member in data:
             token = _token(config.zip.members, member)
-            mine = [name for name, value in tokens.items() if value == token]
+            mine = [
+                name
+                for name, value in tokens.items()
+                if (value or "").casefold() == (token or "").casefold()
+            ]
             if not mine:
                 raise _Refused(
                     "recon file missing: " + control.file.replace(TOKEN, token or ""),
@@ -365,7 +402,7 @@ def _pair_controls(
             continue
         unused = list(range(len(rows)))
         for member in members:
-            hits = [i for i in unused if fnmatch.fnmatchcase(member, rows[i][control.file_column])]
+            hits = [i for i in unused if _match(member, rows[i][control.file_column])]
             if len(hits) != 1:
                 raise _Refused(f"control file {name} has {len(hits)} row(s) for {member}")
             unused.remove(hits[0])
@@ -406,19 +443,20 @@ def _copy(source: Any, target: Any, skip: str | None) -> tuple[bytes, bytes]:
     return held, (header if header is not held else b"")
 
 
-def _write_member(
+def _stage_member(
     archive: zipfile.ZipFile, info: zipfile.ZipInfo, target: Path, skip: str | None
-) -> tuple[bytes, bytes]:
+) -> tuple[Path, bytes, bytes]:
+    """Copy one member to a hidden ``.part`` file. The caller renames it once the recon matches."""
+
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(f".{target.name}.part")
     try:
         with archive.open(info) as source, open(partial, "wb") as out:
             line, header = _copy(source, out, skip)
-        os.replace(partial, target)
-    finally:
-        if partial.exists():
-            partial.unlink()
-    return line, header
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise
+    return partial, line, header
 
 
 def _inline(config: PipelineConfig, member: Member, line: bytes, header: bytes) -> None:
@@ -550,28 +588,179 @@ def _sum_column_problem(
     return None
 
 
+_LINE_FORMATS = frozenset({"csv", "delimited", "text", "fixed_width", "json"})
+# Parquet, avro, and excel are summed by Spark. Without a reader the check is skipped, so a
+# unit test of a fake file can still unpack; the job always passes one.
+_COLUMNAR_FORMATS = frozenset({"parquet", "avro", "excel"})
+TotalsOf = Callable[[str, str, str | None, bool], tuple[int, str | None]]
+
+
+def _sum_is_text(config: PipelineConfig) -> bool:
+    column = (config.zip.control.sum_column or "").lower()
+    if not column:
+        return False
+    for declared in config.columns:
+        if declared.name.lower() == column:
+            return declared.type_name.lower().split("(", 1)[0] in {"string", "varchar", "char"}
+    return False
+
+
+def _number_field(text: str, what: str) -> Decimal:
+    try:
+        return Decimal(text.strip())
+    except InvalidOperation:
+        raise _Refused(f"{what} is not a number: {text.strip()!r}") from None
+
+
+def _line_figures(config: PipelineConfig, path: Path) -> tuple[int, Decimal | None]:
+    """Data rows and the sum column in a line file. The header is not a data row for csv."""
+
+    control = config.zip.control
+    column = control.sum_column
+    fmt = config.file_format
+    delimiter = config.delimiter if fmt != "fixed_width" else None
+    if fmt in ("csv", "delimited") and delimiter is None:
+        delimiter = ","
+    skip_header = bool(config.header) and fmt in ("csv", "delimited")
+    count = 0
+    total = Decimal(0) if column else None
+    header: list[str] | None = None
+    with open(path, encoding="utf-8-sig", errors="replace") as handle:
+        for raw in handle:
+            line = raw.rstrip("\r\n")
+            if not line.strip():
+                continue
+            if fmt == "json":
+                try:
+                    record = json.loads(line)
+                except ValueError as error:
+                    raise _Refused(f"{path.name} has a line that is not JSON: {error}") from None
+                count += 1
+                if column and total is not None:
+                    if not isinstance(record, dict):
+                        raise _Refused(f"{path.name} is not a JSON object")
+                    found = next(
+                        (
+                            value
+                            for key, value in record.items()
+                            if str(key).lower() == column.lower()
+                        ),
+                        None,
+                    )
+                    if found is None:
+                        raise _Refused(f"recon sum column {column} is not in {path.name}")
+                    total += _number_field(str(found), f"{path.name} {column}")
+                continue
+            if skip_header and header is None:
+                header = _split(line, delimiter)
+                continue
+            count += 1
+            if column is None or total is None:
+                continue
+            if fmt == "fixed_width":
+                slot = next(
+                    (c for c in config.fixed_columns if c.name.lower() == column.lower()), None
+                )
+                if slot is None:
+                    raise _Refused(f"recon sum column {column} is not in {path.name}")
+                if len(line) < slot.start:
+                    raise _Refused(
+                        f"recon sum column {column} starts at {slot.start}; "
+                        f"a line of {path.name} is {len(line)} long"
+                    )
+                total += _number_field(
+                    line[slot.start - 1 : slot.start - 1 + slot.length], f"{path.name} {column}"
+                )
+                continue
+            fields = _split(line, delimiter)
+            if header is not None:
+                names = [name.strip().lower() for name in header]
+                if column.lower() not in names:
+                    raise _Refused(f"recon sum column {column} is not in {path.name}")
+                index = names.index(column.lower())
+            else:
+                declared = [c.name.lower() for c in config.columns]
+                index = declared.index(column.lower()) if column.lower() in declared else -1
+            if index < 0 or index >= len(fields):
+                raise _Refused(f"recon sum column {column} is not in {path.name}")
+            total += _number_field(fields[index], f"{path.name} {column}")
+    return count, total
+
+
+def _figures(
+    config: PipelineConfig, path: Path, totals_of: TotalsOf | None
+) -> tuple[int, Decimal | None]:
+    if config.file_format in _LINE_FORMATS:
+        return _line_figures(config, path)
+    if config.file_format in _COLUMNAR_FORMATS and totals_of is not None:
+        column = config.zip.control.sum_column
+        count, total = totals_of(str(path), config.file_format, column, _sum_is_text(config))
+        return count, (Decimal(total) if total is not None else None)
+    return 0, None
+
+
+def _disagree(member: Member, count: int, total: Decimal | None) -> str:
+    """Why this file's own rows do not match its control, or empty when they do."""
+
+    if member.recon_count is not None and member.recon_count != count:
+        return f"recon count: control {member.recon_count}, file {count}"
+    if member.recon_sum is not None:
+        expected = Decimal(member.recon_sum)
+        scale = Decimal(1).scaleb(expected.as_tuple().exponent)
+        actual = (total or Decimal(0)).quantize(scale)
+        if actual != expected:
+            return f"recon sum: control {expected}, file {actual}"
+    return ""
+
+
+def _require_match(
+    config: PipelineConfig, member: Member, path: Path, totals_of: TotalsOf | None
+) -> None:
+    """Refuse the delivery when the file's count or sum is not the control's. ``where: none`` has
+    no sender figure, so there is nothing to refuse."""
+
+    if config.zip.control.where == "none":
+        return
+    if config.file_format in _COLUMNAR_FORMATS and totals_of is None:
+        return
+    count, total = _figures(config, path, totals_of)
+    problem = _disagree(member, count, total)
+    if problem:
+        raise _Refused(
+            problem,
+            source=member.recon_source,
+            recon_count=member.recon_count,
+            recon_sum=member.recon_sum,
+            actual_count=count,
+            actual_sum=str(total) if total is not None else None,
+        )
+
+
+def _commit(partial: Path, target: Path) -> None:
+    os.replace(partial, target)
+
+
 class _ZipKind:
     """A delivery that is a zip: its data members are written out of it."""
 
     @staticmethod
     def acknowledged(config: PipelineConfig, path: Path) -> list[str]:
-        """The names this zip's acknowledgement files are named after."""
+        """The zip's own name: the companion is ``<zip name><suffix>``, beside the zip."""
 
-        ack = config.zip.acknowledge
-        if ack is None:
+        if config.zip.acknowledge is None:
             return []
-        if ack.of == "delivery":
-            return [_original_name(path.name)]
-        with _open(path) as archive:
-            infos, controls = _plan(config, archive)
-        if ack.of == "control":
-            return sorted(controls)
-        return [info.filename.rsplit("/", 1)[-1] for info in infos]
+        return [_original_name(path.name)]
 
     @staticmethod
-    def take(config, path, grain, *, replace, dry_run, columns_of) -> list[Member]:
+    def take(config, path, grain, *, replace, dry_run, columns_of, totals_of) -> list[Member]:
         return _extract_zip(
-            config, path, grain, replace=replace, dry_run=dry_run, columns_of=columns_of
+            config,
+            path,
+            grain,
+            replace=replace,
+            dry_run=dry_run,
+            columns_of=columns_of,
+            totals_of=totals_of,
         )
 
 
@@ -584,7 +773,7 @@ class _FileKind:
         return [_original_name(path.name)] if config.zip.acknowledge is not None else []
 
     @staticmethod
-    def take(config, path, grain, *, replace, dry_run, columns_of) -> list[Member]:
+    def take(config, path, grain, *, replace, dry_run, columns_of, totals_of) -> list[Member]:
         name = _original_name(path.name)
         control = config.zip.control
         target = _member_target(config, grain, name, name)
@@ -607,6 +796,7 @@ class _FileKind:
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             if control.where != "inline":
+                _require_match(config, member, path, totals_of)
                 os.replace(path, target)
                 return [member]
             partial = target.with_name(f".{target.name}.part")
@@ -614,7 +804,8 @@ class _FileKind:
                 with open(path, "rb") as source, open(partial, "wb") as out:
                     line, header = _copy(source, out, control.line)
                 _inline(config, member, line, header)
-                os.replace(partial, target)
+                _require_match(config, member, partial, totals_of)
+                _commit(partial, target)
             finally:
                 partial.unlink(missing_ok=True)
         except OSError as error:
@@ -634,6 +825,7 @@ def extract(
     replace: bool = False,
     dry_run: bool = False,
     columns_of: ColumnsOf | None = None,
+    totals_of: TotalsOf | None = None,
 ) -> list[Member]:
     """Take this table's files from the delivery at ``path`` into ``<raw_path>/<grain>/``.
 
@@ -643,7 +835,13 @@ def extract(
     """
 
     return _kind(config).take(
-        config, path, grain, replace=replace, dry_run=dry_run, columns_of=columns_of
+        config,
+        path,
+        grain,
+        replace=replace,
+        dry_run=dry_run,
+        columns_of=columns_of,
+        totals_of=totals_of,
     )
 
 
@@ -655,6 +853,7 @@ def _extract_zip(
     replace: bool,
     dry_run: bool,
     columns_of: ColumnsOf | None,
+    totals_of: TotalsOf | None,
 ) -> list[Member]:
     zip_name = path.name
     control = config.zip.control
@@ -681,19 +880,23 @@ def _extract_zip(
         if dry_run:
             return members
         written: list[Path] = []
+        partial: Path | None = None
         try:
             for info, member in zip(infos, members, strict=True):
                 skip = control.line if control.where == "inline" else None
-                line, header = _write_member(archive, info, Path(member.path), skip)
-                written.append(Path(member.path))
+                partial, line, header = _stage_member(archive, info, Path(member.path), skip)
                 if skip:
                     _inline(config, member, line, header)
-                problem = _sum_column_problem(
-                    config, Path(member.path), member.member, columns_of=columns_of
-                )
+                problem = _sum_column_problem(config, partial, member.member, columns_of=columns_of)
                 if problem:
                     raise _Refused(problem)
+                _require_match(config, member, partial, totals_of)
+                _commit(partial, Path(member.path))
+                partial = None
+                written.append(Path(member.path))
         except (_Refused, zipfile.BadZipFile, EOFError, OSError) as error:
+            if partial is not None:
+                partial.unlink(missing_ok=True)
             for done in written:
                 done.unlink(missing_ok=True)
             if isinstance(error, _Refused):
@@ -769,6 +972,7 @@ def unpack_zip(
     replace: bool = False,
     inbound: Inbound | None = None,
     columns_of: ColumnsOf | None = None,
+    totals_of: TotalsOf | None = None,
 ) -> list[Outcome]:
     """Take one delivery for every table it feeds: all of them, or none."""
 
@@ -833,7 +1037,12 @@ def unpack_zip(
     try:
         for config in tables:
             extracted[config.pipeline_id] = extract(
-                config, path, stamp, replace=replace, columns_of=columns_of
+                config,
+                path,
+                stamp,
+                replace=replace,
+                columns_of=columns_of,
+                totals_of=totals_of,
             )
     except _Refused as refused:
         for members in extracted.values():
@@ -851,6 +1060,10 @@ def unpack_zip(
             row = outcome(config, "FAILED", ARCHIVE + str(refused), str(target))
             if refused.source:
                 row.recon_source = refused.source
+            row.recon_count = refused.recon_count
+            row.recon_sum = refused.recon_sum
+            row.recon_actual_count = refused.actual_count
+            row.recon_actual_sum = refused.actual_sum
             rows.append(row)
         return rows
     in_place = path.parent == volume_root(first.path) / UNPACKED_FOLDER / stamp
@@ -987,16 +1200,36 @@ def unpack_zips(
         return []
     history = zip_history(spark, catalog, [c.pipeline_id for c in zipped])
     columns_of = spark_columns(spark)
+    totals_of = spark_totals(spark)
     outcomes: list[Outcome] = []
     for path, tables in inbound.deliveries.items():
         outcomes.extend(
-            unpack_zip(path, tables, now, history, inbound=inbound, columns_of=columns_of)
+            unpack_zip(
+                path,
+                tables,
+                now,
+                history,
+                inbound=inbound,
+                columns_of=columns_of,
+                totals_of=totals_of,
+            )
         )
     by_id = {c.pipeline_id: c for c in zipped}
+    update_id = f"{ZIP_UPDATE}{run_id}"
     write_rows(
         spark,
         catalog,
-        [_archive_row(by_id[o.pipeline_id], o, f"{ZIP_UPDATE}{run_id}", now) for o in outcomes],
+        [_archive_row(by_id[o.pipeline_id], o, update_id, now) for o in outcomes],
+    )
+    write_ledger_rows(
+        spark,
+        catalog,
+        [
+            _ledger_row(by_id[o.pipeline_id], o, update_id, now)
+            for o in outcomes
+            if o.recon_actual_count is not None
+        ],
+        now,
     )
     failed = [o for o in outcomes if o.status == "FAILED"]
     for o in failed:
@@ -1010,6 +1243,24 @@ def spark_columns(spark: Any) -> ColumnsOf:
     """Read a parquet or avro file's columns from its footer or header, not its rows."""
 
     return lambda path, fmt: list(spark.read.format(fmt).load(path).columns)
+
+
+def spark_totals(spark: Any) -> TotalsOf:
+    """Count and sum a parquet, avro, or excel file. A string sum column is cast first."""
+
+    def read(path: str, fmt: str, column: str | None, as_string: bool) -> tuple[int, str | None]:
+        frame = spark.read.format(fmt)
+        if fmt == "excel":
+            frame = frame.option("header", "true")
+        loaded = frame.load(path)
+        if not column:
+            return int(loaded.count()), None
+        value = f"try_cast(`{column}` AS DECIMAL(38,9))" if as_string else f"`{column}`"
+        row = loaded.selectExpr("count(*) AS n", f"sum({value}) AS total").first()
+        total = row["total"]
+        return int(row["n"]), (None if total is None else str(total))
+
+    return read
 
 
 def _summary(failed: list[Outcome]) -> str:
@@ -1049,6 +1300,46 @@ def write_rows(spark: Any, catalog: str, rows: list[dict[str, Any]]) -> None:
     )
 
 
+def _ledger_row(
+    config: PipelineConfig, outcome: Outcome, update_id: str, now: datetime
+) -> dict[str, Any]:
+    """One ``load_ledger`` row for a delivery refused before anything was written."""
+
+    read = outcome.recon_actual_count or 0
+    return {
+        "layer": "bronze",
+        "job_name": config.job_name or f"{config.source_system}_{config.delivery or 'adhoc'}",
+        "started_at": now,
+        "update_id": update_id,
+        "dataflow": config.pipeline_id,
+        "load_kind": "regular",
+        "target_status": "FAILED",
+        "ended_at": now,
+        "target_table": config.table_name("bronze"),
+        "source_kind": "volume_files",
+        "rows_read": read,
+        "rows_inserted": 0,
+        "rows_dropped": read,
+        "files_read": 1,
+        "files_failed": 1,
+        "failure_reason": outcome.message,
+    }
+
+
+def write_ledger_rows(spark: Any, catalog: str, rows: list[dict[str, Any]], now: datetime) -> None:
+    """Append refused deliveries to ``load_ledger``. No new column."""
+
+    if not rows:
+        return
+    from lakeflow_framework.load_metrics import LEDGER
+    from lakeflow_framework.pipeline_metrics import LEDGER_SCHEMA, ledger_records
+
+    meta = f"{require_catalog(catalog)}.framework_meta"
+    spark.createDataFrame(ledger_records(rows, now), LEDGER_SCHEMA).write.mode(
+        "append"
+    ).saveAsTable(f"{meta}.{LEDGER}")
+
+
 def _decimal(value: Any) -> Decimal | None:
     if value is None:
         return None
@@ -1083,8 +1374,14 @@ def _archive_row(
         "src_file_path": outcome.path,
         "src_file_name": outcome.zip_name,
         "error_message": outcome.message,
+        "rows_read": outcome.recon_actual_count or 0,
+        "rows_dropped": (outcome.recon_actual_count or 0) if outcome.status == "FAILED" else 0,
         "recon_where": outcome.recon_where,
         "recon_source": outcome.recon_source,
+        "recon_count": outcome.recon_count,
+        "recon_sum": outcome.recon_sum,
+        "recon_actual_count": outcome.recon_actual_count,
+        "recon_actual_sum": outcome.recon_actual_sum,
     }
 
 
@@ -1362,7 +1659,7 @@ def is_delivery_item(config: PipelineConfig, item: str) -> bool:
         return is_zip_item(item)
     if item.startswith("/") and plain_path(item).startswith(plain_path(config.path.rstrip("/"))):
         return False
-    return fnmatch.fnmatchcase(_original_name(Path(item).name), config.zip.glob)
+    return _match(_original_name(Path(item).name), config.zip.glob)
 
 
 def find_archive(config: PipelineConfig, item: str) -> tuple[Path, str | None]:
@@ -1459,7 +1756,15 @@ def prepare_backfill(
         grain = grain or grain_stamp(config, now)
         name = _original_name(path.name)
         try:
-            members = extract(config, path, grain, replace=True, dry_run=dry_run)
+            members = extract(
+                config,
+                path,
+                grain,
+                replace=True,
+                dry_run=dry_run,
+                columns_of=spark_columns(spark),
+                totals_of=spark_totals(spark),
+            )
         except _Refused as refused:
             if not dry_run:
                 failed = _refuse_reprocess(

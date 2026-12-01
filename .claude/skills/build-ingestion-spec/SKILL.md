@@ -30,7 +30,7 @@ Ask only what you cannot tell from the user's message or a sample file:
 | --- | --- |
 | Format x quarantine style x schema evolution | `framework_examples/format_matrix/sources/fmtdemo/finance/fmtdemo_<format>_<style>_<evolution>.yaml` |
 | Zip with a recon record | `framework_examples/zip_formats/sources/zipdemo/finance/zipdemo_<format>_<recon>.yaml` |
-| Zip or plain file with a `.OK`, or a plain file with a trailer | `framework_examples/zip_formats/sources/ackdemo/finance/`. The README table names which spec matches `of: control`, `delivery`, `data`, a custom suffix, or no companion at all |
+| Zip or plain file with a `.OK`, or a plain file with a trailer | `framework_examples/zip_formats/sources/ackdemo/finance/`. A zip waits for `<zip name>.OK` and a plain file waits for `<file name>.OK`. The README table names which spec matches a companion, a custom suffix, or no companion at all |
 | A source with several tables | `framework_examples/ingestion/sources/` |
 
 Styles: `noquar`, `quarblock`, `rules_quar`, `rules_drop`, `rules_warn`, `rules_fail`, `rules_mixed`.

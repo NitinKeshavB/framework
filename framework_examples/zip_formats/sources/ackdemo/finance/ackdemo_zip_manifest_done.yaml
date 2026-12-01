@@ -44,7 +44,7 @@ source:                                     # REQUIRED. The files: format and it
       wait: 4h                              # REQUIRED. How long to wait from arrival, then FAILED: <n>s|m|h|d, n > 0 (30m, 2h, 1d)
       suffix: .done                         # optional. Default .OK. Starts with '.', at most 10 characters. default .OK. Starts with ".", at most 10 characters
       # optional, not set here:
-      #   of: delivery (default) | control | data
+      #   suffix: .OK (default), matched in any case. The companion is the delivery's own name
     # optional, not set here:
     #   folder: where deliveries land (default inbound; not starting _)
     #   grain: day | minute | month (default from the delivery schedule)

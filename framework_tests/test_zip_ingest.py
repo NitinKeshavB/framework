@@ -444,6 +444,7 @@ class _Spark:
     def __init__(self, answers=None):
         self.sql_seen: list[str] = []
         self.appended: list[tuple] = []
+        self.writes: list[tuple[str, list]] = []
         self.answers = answers or []
 
     def sql(self, text):
@@ -462,6 +463,7 @@ class _Spark:
 
             def saveAsTable(self, name):
                 spark.appended.extend(records)
+                spark.writes.append((name, list(records)))
                 spark.table = name
 
         class _Frame:
@@ -939,8 +941,12 @@ def test_the_sample_deliveries_unpack_with_their_recon(tmp_path, volume):
         },
     )
     (outcome,) = zip_ingest.unpack_zip(path, [abs_table], NOW, {})
-    (member,) = outcome.members
-    assert (member.recon_count, member.recon_sum) == (3679, "87086.87")
+    # The sample .dat is a 19-row excerpt. The .ctl is the full delivery, so the check refuses
+    # it before anything is written and still records the control figures.
+    assert outcome.status == "FAILED"
+    assert "recon count: control 3679, file 19" in outcome.message
+    assert (outcome.recon_count, outcome.recon_sum) == (3679, "87086.87")
+    assert not [p for p in (volume / "things").rglob("*") if p.is_file()]
 
     cm_table = _local(_table(tmp_path / "c", CM_ZIP), volume)
     raw = (SAMPLES / "cm_file_sample.csv").read_bytes()
@@ -990,22 +996,16 @@ def test_a_zip_with_no_control_and_no_acknowledge_loads_as_a_regular_delivery(tm
 
 
 @pytest.mark.parametrize(
-    ("of", "source", "members", "ack"),
+    ("source", "members", "ack"),
     [
-        ("delivery", ABS_ZIP, {"abs_01730.dat": ABS_DAT, "abs_01730.ctl": ABS_CTL}, "abs_1.zip.OK"),
-        (
-            "control",
-            ABS_ZIP,
-            {"abs_01730.dat": ABS_DAT, "abs_01730.ctl": ABS_CTL},
-            "abs_01730.ctl.OK",
-        ),
-        ("data", BARE_ZIP, {"cm_1.csv": TI_CSV}, "cm_1.csv.OK"),
+        (ABS_ZIP, {"abs_01730.dat": ABS_DAT, "abs_01730.ctl": ABS_CTL}, "abs_1.zip.OK"),
+        (BARE_ZIP, {"cm_1.csv": TI_CSV}, "cm_1.zip.OK"),
     ],
 )
 def test_a_delivery_waits_for_its_acknowledgement_then_moves_with_it(
-    tmp_path, volume, of, source, members, ack
+    tmp_path, volume, source, members, ack
 ):
-    spec = _acked(source, f"    acknowledge: {{wait: 2h, of: {of}}}\n")
+    spec = _acked(source, "    acknowledge: {wait: 2h}\n")
     config = _local(_table(tmp_path, spec), volume)
     name = "abs_1.zip" if source is ABS_ZIP else "cm_1.zip"
     path = _arrived(_zip(volume / "inbound", name, members), timedelta(minutes=10))
@@ -1065,6 +1065,68 @@ def test_an_acknowledgement_file_is_never_a_delivery(tmp_path, volume):
 
     assert [p.name for p in found.deliveries] == ["TI_1AU.csv"]
     assert found.has(volume / "inbound", "ti_1au.csv.ok")
+
+
+def test_a_zip_name_matches_in_any_case(tmp_path, volume):
+    config = _local(_table(tmp_path, ABS_ZIP), volume)
+    path = _zip(
+        volume / "inbound",
+        "abs_20261101.ZIP",
+        {"ABS_01730.DAT": ABS_DAT, "abs_01730.CTL": ABS_CTL},
+    )
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert outcome.status == "PROCESSED"
+    assert outcome.members[0].member == "ABS_01730.DAT"
+
+
+def test_a_count_that_does_not_match_is_refused_before_the_file_is_written(tmp_path, volume):
+    config = _local(_table(tmp_path, ABS_ZIP), volume)
+    short = "thing_id|amount\nA001|10.25\n"
+    _zip(volume / "inbound", "abs_1.zip", {"abs_01730.dat": short, "abs_01730.ctl": ABS_CTL})
+    spark = _Spark()
+
+    with pytest.raises(zip_ingest.ZipFailure, match="recon count: control 2, file 1"):
+        zip_ingest.unpack_zips(spark, "framework_dev", [config], run_id="42", now=NOW)
+
+    assert not [p for p in (volume / "things").rglob("*") if p.is_file()]
+    assert (volume / "_failed" / GRAIN / "abs_1.zip").is_file()
+    detail = _appended(spark)
+    assert detail[0]["status"] == "FAILED" and detail[0]["recon_actual_count"] == 1
+    assert any("load_ledger" in name for name, _rows in spark.writes)
+
+
+def test_a_string_sum_column_is_cast_when_spark_reads_the_file():
+    seen: list[str] = []
+
+    class _Frame:
+        def option(self, *_args):
+            return self
+
+        def load(self, _path):
+            return self
+
+        def selectExpr(self, *exprs):
+            seen.extend(exprs)
+            return self
+
+        def first(self):
+            return {"n": 2, "total": "30.50"}
+
+        def count(self):
+            return 2
+
+    class _Read:
+        def format(self, _fmt):
+            return _Frame()
+
+    count, total = zip_ingest.spark_totals(type("S", (), {"read": _Read()})())(
+        "x.parquet", "parquet", "amount", True
+    )
+
+    assert (count, total) == (2, "30.50")
+    assert any("try_cast(`amount` AS DECIMAL(38,9))" in expr for expr in seen)
 
 
 def test_a_missing_sum_column_fails_the_delivery_and_writes_nothing(tmp_path, volume):
@@ -1182,8 +1244,8 @@ def test_a_backfill_names_a_delivery_by_its_inbound_pattern(tmp_path, volume):
         (TI_FILE + '  zip:\n    glob: "a_*.zip"\n    members: "a.csv"\n', "not both"),
         (TI_FILE.replace("TI_*AU.csv", "TI_*.zip"), "inbound.glob"),
         (TI_FILE + '    control: {where: file, file: "x.ctl", count: C}\n', "where file"),
-        (_acked(BARE_ZIP, "    acknowledge: {wait: 2h, of: control}\n"), "of control"),
-        (_acked(TI_FILE, "    acknowledge: {wait: 2h, of: data}\n"), "of"),
+        (_acked(BARE_ZIP, "    acknowledge: {wait: 2h, of: control}\n"), "does not take of"),
+        (_acked(TI_FILE, "    acknowledge: {wait: 2h, of: data}\n"), "does not take of"),
         (_acked(BARE_ZIP, "    acknowledge: {wait: soon}\n"), "wait"),
         (_acked(BARE_ZIP, "    acknowledge: {wait: 0h}\n"), "wait"),
         (_acked(BARE_ZIP, "    acknowledge: {wait: 2h, suffix: OK}\n"), "suffix"),

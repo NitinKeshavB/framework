@@ -99,7 +99,6 @@ CONTROL_LINES = ("first", "last")
 NEXT_RUN = ("proceed", "hold")
 # What an acknowledgement file (``<name><suffix>``) is named after: the delivery itself (the zip or
 # the plain file), each control file in a zip, or each data file in a zip.
-ACK_OF = ("delivery", "control", "data")
 ACK_SUFFIX = ".OK"
 _ACK_WAIT = re.compile(r"^\s*(\d+)\s*([smhd])\s*$")
 _ACK_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -174,12 +173,14 @@ class Control:
 
 @dataclass(frozen=True)
 class Acknowledge:
-    """A delivery is taken only once its acknowledgement file, ``<name><suffix>``, is in the
-    inbound folder too. ``of`` says what ``name`` is (see ACK_OF). Until ``wait`` has passed since
-    the delivery arrived each run records it waiting; after that it fails."""
+    """A delivery is taken only once its own acknowledgement file is in the inbound folder too.
+
+    The companion is ``<zip name><suffix>`` for a zip and ``<data file name><suffix>`` for a plain
+    file. It is never named after a control file and never read from inside the zip. Until
+    ``wait`` has passed since the delivery arrived each run records it waiting; after that it fails.
+    """
 
     wait: timedelta
-    of: str = "delivery"
     suffix: str = ACK_SUFFIX
 
     @property
@@ -1381,7 +1382,7 @@ def _parse_file_source(
 
 _ZIP_KEYS = frozenset({"glob", "members", "folder", "on_fail", "grain", "control", "acknowledge"})
 _INBOUND_KEYS = _ZIP_KEYS - {"members"}
-_ACK_KEYS = frozenset({"of", "suffix", "wait"})
+_ACK_KEYS = frozenset({"suffix", "wait"})
 _CONTROL_KEYS = frozenset(
     {"where", "file", "file_column", "count", "sum", "sum_column", "line", "delimiter", "next_run"}
 )
@@ -1462,29 +1463,24 @@ def _zip_source(
         )
     acknowledge = None
     if value.get("acknowledge") is not None:
-        acknowledge = _acknowledge(value["acknowledge"], control, key, label, errors)
+        acknowledge = _acknowledge(value["acknowledge"], key, label, errors)
     if len(errors) > found or not (glob and members and control):
         return None
     return ZipSource(glob, members, control, folder, on_fail, grain, acknowledge, packed)
 
 
-def _acknowledge(
-    value: Any, control: Control | None, key: str, label: str, errors: list[str]
-) -> Acknowledge | None:
+def _acknowledge(value: Any, key: str, label: str, errors: list[str]) -> Acknowledge | None:
     if not isinstance(value, dict):
         errors.append(f"{label}: {key}.acknowledge must be a mapping with wait, such as wait: 2h")
         return None
-    unknown = sorted(set(value) - _ACK_KEYS)
+    if "of" in value:
+        errors.append(
+            f"{label}: {key}.acknowledge does not take of; the companion is always the "
+            "delivery's own file, <zip name>.OK or <data file>.OK"
+        )
+    unknown = sorted(set(value) - _ACK_KEYS - {"of"})
     if unknown:
         errors.append(f"{label}: {key}.acknowledge does not take {', '.join(unknown)}")
-    of = str(value.get("of") or "delivery")
-    if of not in ACK_OF:
-        errors.append(f"{label}: {key}.acknowledge.of must be one of {', '.join(ACK_OF)}")
-        return None
-    if key == "inbound" and of != "delivery":
-        errors.append(f"{label}: inbound.acknowledge.of is delivery: the file is the delivery")
-    if of == "control" and (control is None or control.where != "file"):
-        errors.append(f"{label}: zip.acknowledge.of control needs zip.control.where file")
     suffix = str(value.get("suffix") or ACK_SUFFIX)
     if not suffix.startswith(".") or len(suffix) > 10 or not _NAME_PATTERN.match(suffix):
         errors.append(f"{label}: {key}.acknowledge.suffix is a file name ending, such as .OK")
@@ -1496,7 +1492,7 @@ def _acknowledge(
         )
         return None
     seconds = int(wait.group(1)) * _ACK_UNITS[wait.group(2)]
-    return Acknowledge(timedelta(seconds=seconds), of, suffix)
+    return Acknowledge(timedelta(seconds=seconds), suffix)
 
 
 def _control(
@@ -1634,8 +1630,6 @@ def _zip_document(zipped: ZipSource) -> dict[str, Any]:
         document["on_fail"] = zipped.on_fail
     if zipped.acknowledge is not None:
         ack: dict[str, Any] = {"wait": zipped.acknowledge.wait_text}
-        if zipped.acknowledge.of != "delivery":
-            ack["of"] = zipped.acknowledge.of
         if zipped.acknowledge.suffix != ACK_SUFFIX:
             ack["suffix"] = zipped.acknowledge.suffix
         document["acknowledge"] = ack

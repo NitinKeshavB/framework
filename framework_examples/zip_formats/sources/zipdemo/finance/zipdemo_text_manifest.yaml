@@ -25,6 +25,8 @@ source:
     glob: "TEXT_MANIFEST_*.zip"             # REQUIRED. Archive name: * and ?, ends .zip, no {token}
     members: "text_*.txt"                   # REQUIRED. Data file name in the zip: * and ?, {token} at most once
     on_fail: block_zip                      # optional. continue (default) | block_zip. one failed file takes the whole zip out
+    # acknowledge: {wait: 2h}  # optional. Waits for <zip name>.OK beside the zip. Omit and nothing waits.
+    # Names match in any case. A count or sum is checked before the file is placed for the pipeline.
     # optional, not set here:
     #   folder: where zips land (default inbound; not starting _)
     #   grain: day | minute | month (default from the delivery schedule)

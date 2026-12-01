@@ -226,13 +226,12 @@
     },
     "acknowledge": {
       "type": "object",
-      "description": "Optional: wait for a companion file (e.g. X.ctl.OK) before taking the delivery. Each run it is missing records a WARNING; after wait from the delivery's arrival it is FAILED and moved to _failed.",
+      "description": "Optional. A zip waits for <zip name><suffix> and a plain file waits for <file name><suffix>, beside the delivery, never inside a zip. Each run it is missing records a WARNING; after wait from arrival it is FAILED and moved to _failed. Omit it and nothing waits. A backfill does not wait.",
       "additionalProperties": false,
       "required": ["wait"],
       "properties": {
         "wait": { "type": "string", "pattern": "^\\s*[0-9]+\\s*[smhd]\\s*$", "description": "How long after the delivery arrives its acknowledgement may come, e.g. 30m, 2h, 1d." },
-        "of": { "type": "string", "enum": ["delivery", "control", "data"], "default": "delivery", "description": "delivery: <zip or file name><suffix>. control: one per control file in the zip (needs control.where file). data: one per data file in the zip." },
-        "suffix": { "type": "string", "default": ".OK", "description": "Added to the acknowledged name; matched in any case." }
+        "suffix": { "type": "string", "default": ".OK", "description": "Added to the delivery's own name (<zip name> or <data file name>); matched in any case. The companion is never inside the zip." }
       }
     }
   }

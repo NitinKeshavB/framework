@@ -426,8 +426,9 @@ def _globs_meet(first: str, second: str) -> bool:
     first, second = first.replace(TOKEN, "*"), second.replace(TOKEN, "*")
     return (
         first == second
-        or any(fnmatch.fnmatchcase(name, second) for name in names(first))
-        or any(fnmatch.fnmatchcase(name, first) for name in names(second))
+        or first.casefold() == second.casefold()
+        or any(fnmatch.fnmatchcase(name.casefold(), second.casefold()) for name in names(first))
+        or any(fnmatch.fnmatchcase(name.casefold(), first.casefold()) for name in names(second))
     )
 
 

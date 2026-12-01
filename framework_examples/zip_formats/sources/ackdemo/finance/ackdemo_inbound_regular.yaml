@@ -35,7 +35,7 @@ source:                                     # REQUIRED. The files: format and it
     #   grain: day | minute | month (default from the delivery schedule)
     #   on_fail: continue | block_zip (default continue)
     #   control: {where: file | inline | none}; left out = where: none
-    #   acknowledge: {wait: 30m | 2h | 1d, of: delivery | control | data, suffix: .OK}
+    #   acknowledge: {wait: 2h}  # zip: <zip name>.OK beside it. inbound: <file name>.OK. Omit: no wait. Backfill never waits
 
 raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
   bronze: {schema: ackdemo_bronze, table: broker_plain}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
