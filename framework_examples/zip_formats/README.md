@@ -61,10 +61,12 @@ The same choices apply to csv, delimited, text, fixed_width, json, parquet, avro
 
 | What you decide | Where in the spec | When you leave it out |
 | --- | --- | --- |
-| What the file is | `format`, plus `delimiter`, `fixed_columns`, or excel's `header_rows` and `data_address` | A format is required |
+| What the file is | `format`, plus `delimiter`, `quote`, `escape`, `escape_any`, `fixed_columns`, or excel's `header_rows` and `data_address` | A format is required. Quote and escape are left at the reader's default |
 | How to recon | `control` | No recon record. The ledger `recon_count` is the number of rows loaded. No sum |
 | Whether a bad row is quarantined | `rules` and `quarantine`. `on_fail` is `quarantine` (default), `drop`, `warn`, or `fail` | No quarantine table is used |
 | The cue to start | `acknowledge` | The file is taken on the run that finds it |
+
+`quote`, `escape`, and `escape_any` are commented on every example and left unset, so each reader keeps its default. On `csv` and `delimited` they change the load. On `text` and `fixed_width` they split a control or inline recon line, and the bronze line stays as written. On `json`, `quote: "'"` allows single-quoted strings and `escape_any` allows a backslash before any character. `parquet`, `avro`, and `excel` refuse them.
 
 `zipdemo_<format>_none` is a zip of every format with row-count recon and no cue. `ackdemo_inbound_rowcount` is the same for a plain file, with quarantine rules, written as parquet: change `format` for another type. `ackdemo_inbound_parquet_ok` is that row-count recon with a `.ok` as the cue.
 

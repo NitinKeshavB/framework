@@ -35,7 +35,8 @@ backfill does not wait.
 A control count or sum is checked before the file is renamed into the raw path. A miss leaves
 nothing for the pipeline, moves the delivery to ``_failed``, and records FAILED on ``load_ledger``
 and ``ledger_detail``. A string sum column is cast to decimal for that check only. Zip, member,
-and control-file names match in any case.
+and control-file names match in any case. ``quote`` and ``escape`` on the spec are used for that
+check and for the load, so a quoted field is counted the way it will be read.
 
 When the recon has a ``sum_column``, every data file must have that column, or the whole delivery
 fails before any file is left in the raw path.
@@ -73,6 +74,7 @@ from lakeflow_framework.config import (
     Acknowledge,
     Control,
     PipelineConfig,
+    reader_quote_escape,
 )
 from lakeflow_framework.failed_files import plain_path, volume_root
 from lakeflow_framework.sqlnames import require_catalog, sql_string
@@ -307,10 +309,92 @@ def _field(fields: list[str], header: list[str] | None, pick: str | int, what: s
     return fields[index]
 
 
-def _split(line: str, delimiter: str | None) -> list[str]:
-    if delimiter is None:
+def _csv_kwargs(quote: str | None, escape: str | None) -> dict[str, Any]:
+    """csv.reader settings for a spec's quote and escape. Empty keeps the reader's default."""
+
+    if quote is None and escape is None:
+        return {}
+    kwargs: dict[str, Any] = {}
+    if quote == "":
+        kwargs["quotechar"] = "\0"
+    elif quote:
+        kwargs["quotechar"] = quote
+    if escape == "" or (escape and escape == (quote or '"')):
+        kwargs["doublequote"] = True
+        kwargs["escapechar"] = None
+    elif escape:
+        kwargs["doublequote"] = False
+        kwargs["escapechar"] = escape
+    return kwargs
+
+
+def _split(
+    line: str, delimiter: str | None, quote: str | None = None, escape: str | None = None
+) -> list[str]:
+    if delimiter is None and quote is None and escape is None:
         return line.split()
-    return next(csv.reader([line], delimiter=delimiter), [])
+    return next(csv.reader([line], delimiter=delimiter or " ", **_csv_kwargs(quote, escape)), [])
+
+
+def _fields(config: PipelineConfig, line: str, delimiter: str | None) -> list[str]:
+    quote, escape = reader_quote_escape(config)
+    return _split(line, delimiter, quote, escape)
+
+
+def _relax_json(line: str, *, single: bool, escape_any: bool) -> str:
+    """Turn one JSON line into text ``json.loads`` accepts.
+
+    ``single`` allows a string in single quotes. ``escape_any`` turns a backslash before any
+    character into that character, while the standard JSON escapes stay escapes.
+    """
+
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    quote: str | None = None
+    while i < n:
+        char = line[i]
+        if quote is None:
+            if single and char == "'":
+                quote = "'"
+                out.append('"')
+            elif char == '"':
+                quote = '"'
+                out.append(char)
+            else:
+                out.append(char)
+            i += 1
+            continue
+        if char == "\\" and i + 1 < n:
+            nxt = line[i + 1]
+            standard = nxt in '"\\/bfnrt' or (nxt == "u" and i + 6 <= n)
+            if standard:
+                take = 6 if nxt == "u" else 2
+                piece = line[i : i + take]
+                if quote == "'":
+                    piece = piece.replace('"', '\\"')
+                out.append(piece)
+                i += take
+                continue
+            if escape_any or (quote == "'" and nxt == "'"):
+                out.append('\\"' if nxt == '"' else "\\\\" if nxt == "\\" else nxt)
+                i += 2
+                continue
+        if char == quote:
+            out.append('"')
+            quote = None
+        elif quote == "'" and char == '"':
+            out.append('\\"')
+        else:
+            out.append(char)
+        i += 1
+    return "".join(out)
+
+
+def _json_record(line: str, config: PipelineConfig) -> Any:
+    if config.quote == "'" or config.escape_any:
+        line = _relax_json(line, single=config.quote == "'", escape_any=config.escape_any)
+    return json.loads(line)
 
 
 def _recon_values(
@@ -332,9 +416,10 @@ def _control_rows(
 ) -> list[dict[str, str]]:
     text = raw.decode("utf-8-sig", errors="replace")
     delimiter = control.delimiter or config.delimiter or ","
+    quote, escape = reader_quote_escape(config)
     lines = [
         line
-        for line in csv.reader(text.splitlines(), delimiter=delimiter)
+        for line in csv.reader(text.splitlines(), delimiter=delimiter, **_csv_kwargs(quote, escape))
         if any(c.strip() for c in line)
     ]
     if not lines:
@@ -471,10 +556,12 @@ def _inline(config: PipelineConfig, member: Member, line: bytes, header: bytes) 
         delimiter = ","
     names = None
     if header and config.header:
-        names = _split(header.decode("utf-8-sig", errors="replace").rstrip("\r\n"), delimiter)
+        names = _fields(
+            config, header.decode("utf-8-sig", errors="replace").rstrip("\r\n"), delimiter
+        )
     what = f"{control.line} line of {member.member}"
     member.recon_count, member.recon_sum = _recon_values(
-        control, _split(text, delimiter), names, what
+        control, _fields(config, text, delimiter), names, what
     )
     member.recon_line = text
 
@@ -557,7 +644,7 @@ def _sum_column_problem(
         first = _first_line(path, skip_first)
         if first is None:
             return f"{missing}: the file is empty" if config.header else None
-        fields = _split(first, config.delimiter or ",")
+        fields = _fields(config, first, config.delimiter or ",")
         if config.header:
             return None if wanted in {f.strip().lower() for f in fields} else missing
         declared = [c.name.lower() for c in config.columns]
@@ -578,7 +665,7 @@ def _sum_column_problem(
         if first is None:
             return None
         try:
-            record = json.loads(first)
+            record = _json_record(first, config)
         except ValueError:
             return f"{missing}: its first line is not a JSON record"
         keys = {str(k).lower() for k in record} if isinstance(record, dict) else set()
@@ -632,7 +719,7 @@ def _line_figures(config: PipelineConfig, path: Path) -> tuple[int, Decimal | No
                 continue
             if fmt == "json":
                 try:
-                    record = json.loads(line)
+                    record = _json_record(line, config)
                 except ValueError as error:
                     raise _Refused(f"{path.name} has a line that is not JSON: {error}") from None
                 count += 1
@@ -652,7 +739,7 @@ def _line_figures(config: PipelineConfig, path: Path) -> tuple[int, Decimal | No
                     total += _number_field(str(found), f"{path.name} {column}")
                 continue
             if skip_header and header is None:
-                header = _split(line, delimiter)
+                header = _fields(config, line, delimiter)
                 continue
             count += 1
             if column is None or total is None:
@@ -672,7 +759,7 @@ def _line_figures(config: PipelineConfig, path: Path) -> tuple[int, Decimal | No
                     line[slot.start - 1 : slot.start - 1 + slot.length], f"{path.name} {column}"
                 )
                 continue
-            fields = _split(line, delimiter)
+            fields = _fields(config, line, delimiter)
             if header is not None:
                 names = [name.strip().lower() for name in header]
                 if column.lower() not in names:

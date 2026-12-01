@@ -71,6 +71,19 @@
           "enum": ["csv", "delimited", "text", "fixed_width", "json", "parquet", "avro", "excel", "yaml"]
         },
         "delimiter": { "type": "string" },
+        "quote": {
+          "type": "string",
+          "enum": ["\"", "'", "none", "double", "single"],
+          "description": "csv, delimited, text, fixed_width, and json. \" or ' wraps a field; none leaves quote marks as text. Omit it and the reader keeps its default. A json ' allows single-quoted strings. parquet, avro, and excel refuse it."
+        },
+        "escape": {
+          "type": "string",
+          "description": "One character that escapes a quote, or none so the quote is written twice (\"\" or ''). Omit it and a set quote escapes with a backslash. json accepts only a backslash."
+        },
+        "escape_any": {
+          "type": "boolean",
+          "description": "The escape character, or a backslash when escape is omitted, escapes the next character rather than only a quote. On json this allows a backslash before any character."
+        },
         "header": { "type": "boolean" },
         "header_rows": { "type": "integer", "enum": [0, 1] },
         "data_address": { "type": "string" },

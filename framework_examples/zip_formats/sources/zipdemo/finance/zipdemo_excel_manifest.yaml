@@ -18,6 +18,7 @@ source:
   data_address: "'Sheet1'!A1"               # REQUIRED for excel. Sheet and first cell
   schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
   # optional, not set here:
+  #   quote, escape, escape_any: refused. parquet, avro, and excel already hold the value
   #   volume: a volume of the raw schema
   #   expect_file: true | false (default true on a schedule)
   #   max_files_per_trigger: integer > 0

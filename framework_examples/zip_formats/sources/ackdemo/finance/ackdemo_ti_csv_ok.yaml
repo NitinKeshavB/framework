@@ -22,6 +22,9 @@ source:                                     # REQUIRED. The files: format and it
   format: csv                               # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   delimiter: ","                            # REQUIRED for csv and delimited. At most 3 characters, no quote
   # optional, not set here:
+  #   quote: " | ' | none | double | single. Omit and the reader keeps its default
+  #   escape: one character, or none ("" or '' writes the quote twice)
+  #   escape_any: true | false (default false). That character escapes the next character
   #   volume: a volume of the raw schema
   #   expect_file: true | false (default true on a schedule)
   #   max_files_per_trigger: integer > 0

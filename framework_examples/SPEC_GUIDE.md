@@ -90,6 +90,9 @@ deliveries and their schedules, the owner. A table spec only repeats a value to 
 | `file_events` | optional, `false` | `true` `false` | Use file events to detect arrivals; Auto Loader reads only |
 | `external_location` | optional | text | `cloud_files` only, which is frozen |
 | `delimiter` | **required for `csv` and `delimited`** | up to 3 characters, no `'` | The separator. `.dat` with `\|` is `delimited` |
+| `quote` | optional | `"` `'` `none` `double` `single` | Whether fields are wrapped, and in which mark. Omit it and each reader keeps its own default. The control file and an inline recon line use the same quote. `json` accepts `"` or `'` (`'` allows single-quoted strings) and refuses `none` |
+| `escape` | optional | one character, or `none` | The character that escapes a quote inside a quoted field. `none` writes the quote twice (`""` or `''`) and a backslash is ordinary text. Omit it when `quote` is set and the escape is `\` |
+| `escape_any` | optional, `false` | `true` `false` | That character escapes the next character, whatever it is, not only a quote. On `json` a backslash may precede any character. Leave `escape` unset to use `\` |
 | `header` | optional, `true` | `true` `false` | The file has no header row |
 | `fixed_columns` | **required for `fixed_width`** | list of `{name, start, length}`, start from 1 | Fixed-width lines (no separator) |
 | `header_rows` | **required for `excel`** | `0` `1` | |
@@ -108,6 +111,9 @@ What each format needs, minimum:
 # csv / delimited
 format: csv
 delimiter: ","            # "|" for delimited
+# quote: "'"              # " | ' | none | double | single. Omit: the reader keeps its default
+# escape: \               # one character, or none ("" or '' writes the quote twice)
+# escape_any: true        # the escape character escapes whatever follows it, on every text format
 # text   one column, `value`
 format: text
 # fixed_width
@@ -122,6 +128,8 @@ format: excel
 header_rows: 1
 data_address: "'Sheet1'!A1"
 ```
+
+`quote`, `escape`, and `escape_any` apply to a plain file, a zip member, and an inbound file the same way. They change the load of `csv` and `delimited`, and how a control file or an inline recon line is split. `text` and `fixed_width` still land each line as written. `json` uses `'` for single-quoted strings and `escape_any` for a backslash before any character. `parquet`, `avro`, and `excel` refuse them: the value is already stored.
 
 ### `schema_evolution`: a column in the file the table does not have
 
@@ -488,6 +496,10 @@ Checklist for a new kind or option:
 | Message starts | Cause | Fix |
 | --- | --- | --- |
 | `delimiter is required for csv` | `csv`/`delimited` with no `delimiter` | add `delimiter` |
+| `quote must be` | `quote` is not `"`, `'`, `none`, `double`, or `single` | use one of those |
+| `quote, escape, and escape_any apply to` | set on `parquet`, `avro`, or `excel` | remove them; those formats already hold the value |
+| `json values are quoted` | `quote: none` on `json` | use `"` or `'` |
+| `json escapes with a backslash` | `escape` on `json` is not `\` | set `escape: \`, or `escape_any: true` |
 | `fixed_width requires fixed_columns` | | add `fixed_columns` |
 | `header_rows must be 0 or 1 for excel` / `data_address is required for excel` | | add both |
 | `schema_evolution add_new_columns cannot name a fixed-width column` | | use `rescue`, or add the column to `fixed_columns` |

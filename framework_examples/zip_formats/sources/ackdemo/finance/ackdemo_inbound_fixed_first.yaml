@@ -21,6 +21,9 @@ source:                                     # REQUIRED. The files: format and it
     - {name: entry_id, start: 1, length: 6}
     - {name: amount, start: 7, length: 10}
   # optional, not set here:
+  #   quote: " | ' | none | double | single. Splits a control or inline recon line
+  #   escape: one character, or none ("" or '' writes the quote twice)
+  #   escape_any: true | false (default false). The bronze line stays as written
   #   volume: a volume of the raw schema
   #   expect_file: true | false (default true on a schedule)
   #   max_files_per_trigger: integer > 0

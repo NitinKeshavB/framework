@@ -16,6 +16,8 @@ source:
   format: excel
   header_rows: 1
   data_address: "'Sheet1'!A1"
+  # optional, not set here:
+  #   quote, escape, escape_any: refused. parquet, avro, and excel already hold the value
 
 raw_to_bronze:
   bronze:

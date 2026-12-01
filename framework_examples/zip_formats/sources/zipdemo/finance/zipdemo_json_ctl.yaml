@@ -16,6 +16,8 @@ source:
   format: json                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
   # optional, not set here:
+  #   quote: ' | single (single-quoted strings) | ". none is refused
+  #   escape_any: true | false (default false). A backslash may precede any character
   #   volume: a volume of the raw schema
   #   expect_file: true | false (default true on a schedule)
   #   max_files_per_trigger: integer > 0

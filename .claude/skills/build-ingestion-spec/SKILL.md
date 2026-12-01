@@ -23,6 +23,11 @@ Ask only what you cannot tell from the user's message or a sample file:
    Or no quarantine at all?
 4. What should happen when the sender adds a column: rescue, add_new_columns, fail, none?
 5. Append only, or keep the latest row per key (scd1) or history (scd2)?
+6. Are fields quoted? `quote` is `"`, `'`, `none`, `double`, or `single`. `escape` is the one
+   character that escapes a quote, or `none` so the quote is written twice (`""` or `''`).
+   `escape_any: true` makes that character escape whatever follows it, on every text format
+   including json. Leave both unset and the reader keeps its default. `parquet`, `avro`, and
+   `excel` do not take them.
 
 ## 2. Copy the nearest example, do not write from scratch
 

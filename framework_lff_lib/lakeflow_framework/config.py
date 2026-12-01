@@ -126,6 +126,11 @@ SCHEMA_EVOLUTION_FORMATS = frozenset(
 )
 # The text formats, where Auto Loader chooses the column types. Parquet and Avro carry their own.
 INFER_SCHEMA_FORMATS = frozenset({"csv", "delimited", "json"})
+# Formats whose reader can be told how quotes and escapes work. Parquet, avro, and excel already
+# hold the value, so a spec that sets quote or escape on them is refused.
+QUOTE_FORMATS = frozenset({"csv", "delimited", "text", "fixed_width", "json"})
+# ``""`` is what ``quote: none`` and ``escape: none`` store: quoting off, or no escape character.
+_QUOTE_WORDS = {'"': '"', "'": "'", "double": '"', "single": "'", "none": ""}
 SECRET_PARTS = ("account_key", "access_key", "secret", "password", "token")
 UNRESOLVED = re.compile(r"\$\{[^}]+\}")
 CLOUD_PATH = re.compile(r"^(abfss|s3)://", re.IGNORECASE)
@@ -270,6 +275,12 @@ class FileSourceOptions:
     path: str
     external_location: str | None = None
     delimiter: str | None = None
+    # None leaves the reader's own default. "" is ``none``: quotes are ordinary text.
+    quote: str | None = None
+    # None leaves the default. "" is ``none``: a quote is written twice and a backslash is text.
+    escape: str | None = None
+    # The escape character applies to the next character, not only to a quote.
+    escape_any: bool = False
     header: bool = True
     header_rows: int | None = None
     data_address: str | None = None
@@ -329,6 +340,9 @@ class PipelineConfig:
     on_fail: str = "quarantine"  # raw_to_bronze.on_fail: every rule's action and the added checks'
     fixed_columns: list[FixedColumn] = field(default_factory=list)
     delimiter: str | None = None
+    quote: str | None = None
+    escape: str | None = None
+    escape_any: bool = False
     header: bool = True
     header_rows: int | None = None
     data_address: str | None = None
@@ -490,6 +504,11 @@ class PipelineConfig:
             }
             _put(source, "external_location", self.external_location)
             _put(source, "delimiter", self.delimiter)
+            if self.quote is not None:
+                source["quote"] = "none" if self.quote == "" else self.quote
+            if self.escape is not None:
+                source["escape"] = "none" if self.escape == "" else self.escape
+            _put(source, "escape_any", True if self.escape_any else None)
             _put(source, "header_rows", self.header_rows)
             _put(source, "data_address", self.data_address)
             _put(source, "max_files_per_trigger", self.max_files_per_trigger)
@@ -1125,6 +1144,9 @@ def _validate_one(document: dict[str, Any], label: str) -> tuple[list[str], Pipe
         rules=rules,
         fixed_columns=fixed_columns,
         delimiter=file_options.delimiter if file_options else None,
+        quote=file_options.quote if file_options else None,
+        escape=file_options.escape if file_options else None,
+        escape_any=file_options.escape_any if file_options else False,
         header=file_options.header if file_options else True,
         header_rows=file_options.header_rows if file_options else None,
         data_address=file_options.data_address if file_options else None,
@@ -1167,6 +1189,9 @@ _FILE_ONLY_KEYS = frozenset(
         "format",
         "path",
         "delimiter",
+        "quote",
+        "escape",
+        "escape_any",
         "header",
         "header_rows",
         "data_address",
@@ -1267,6 +1292,45 @@ def _parse_file_source(
         errors.append(f"{label}: delimiter must be a short literal")
         ok = False
 
+    quote = _parse_quote(source.get("quote"), label, errors)
+    escape = _parse_escape(source.get("escape"), label, errors)
+    escape_any = source.get("escape_any", False)
+    if not isinstance(escape_any, bool):
+        errors.append(f"{label}: escape_any must be true or false")
+        escape_any = False
+        ok = False
+    if quote is None and source.get("quote") is not None:
+        ok = False
+    if escape is None and source.get("escape") is not None:
+        ok = False
+    quoting = quote is not None or escape is not None or escape_any
+    if quoting and file_format in FORMATS and file_format not in QUOTE_FORMATS:
+        errors.append(
+            f"{label}: quote, escape, and escape_any apply to "
+            f"{', '.join(sorted(QUOTE_FORMATS))}; {file_format} already holds the value"
+        )
+        ok = False
+    elif file_format == "json":
+        if quote == "":
+            errors.append(f"{label}: json values are quoted; quote is \" or ', not none")
+            ok = False
+        if escape not in (None, "\\"):
+            errors.append(
+                f"{label}: json escapes with a backslash; set escape: \\ or escape_any: true"
+            )
+            ok = False
+    if escape == "" and escape_any:
+        errors.append(
+            f"{label}: escape_any needs an escape character; leave escape unset to use a backslash"
+        )
+        ok = False
+    if quote and delimiter and quote in str(delimiter):
+        errors.append(f"{label}: quote and the delimiter must be different characters")
+        ok = False
+    if escape and delimiter and escape in str(delimiter):
+        errors.append(f"{label}: escape and the delimiter must be different characters")
+        ok = False
+
     header_rows = source.get("header_rows")
     data_address = source.get("data_address")
     if file_format == "excel":
@@ -1365,6 +1429,9 @@ def _parse_file_source(
         path=path,
         external_location=_optional_text(source.get("external_location")),
         delimiter=str(delimiter) if delimiter else None,
+        quote=quote,
+        escape=escape,
+        escape_any=escape_any,
         header=bool(source.get("header", True)),
         header_rows=int(header_rows) if header_rows in (0, 1) else None,
         data_address=str(data_address) if data_address else None,
@@ -1830,6 +1897,52 @@ def _storage_path(path: str) -> bool:
 def _put(mapping: dict[str, Any], key: str, value: Any) -> None:
     if value is not None:
         mapping[key] = value
+
+
+def reader_quote_escape(config: PipelineConfig) -> tuple[str | None, str | None]:
+    """The quote and escape a line reader should apply.
+
+    None leaves that reader at its own default. ``""`` is ``none``: quotes are ordinary text, or a
+    quote inside a field is written twice and a backslash is ordinary text. A set quote with no
+    escape uses a backslash, which is what the load reader does. ``escape_any`` with no escape
+    also uses a backslash, and that backslash escapes the next character whatever it is.
+    """
+
+    if config.file_format not in QUOTE_FORMATS:
+        return None, None
+    quote = config.quote
+    escape = config.escape
+    if config.file_format == "json":
+        if config.escape_any and escape is None:
+            escape = "\\"
+        return quote, escape
+    if config.escape_any and escape is None:
+        escape = "\\"
+    elif quote is not None and escape is None:
+        escape = "\\"
+    return quote, escape
+
+
+def _parse_quote(value: Any, label: str, errors: list[str]) -> str | None:
+    if value is None:
+        return None
+    key = str(value).strip()
+    if key not in _QUOTE_WORDS:
+        errors.append(f"{label}: quote must be \", ', none, double, or single")
+        return None
+    return _QUOTE_WORDS[key]
+
+
+def _parse_escape(value: Any, label: str, errors: list[str]) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    if text.strip().lower() == "none":
+        return ""
+    if len(text) != 1:
+        errors.append(f"{label}: escape must be one character, or none")
+        return None
+    return text
 
 
 def _section(

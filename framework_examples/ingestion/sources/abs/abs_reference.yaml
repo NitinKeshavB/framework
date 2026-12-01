@@ -16,6 +16,10 @@ source:
   format: csv
   delimiter: ","
   header: true
+  # optional, not set here:
+  #   quote: " | ' | none | double | single. Omit and the reader keeps its default
+  #   escape: one character, or none ("" or '' writes the quote twice)
+  #   escape_any: true | false (default false). That character escapes the next character
 
 raw_to_bronze:
   bronze:

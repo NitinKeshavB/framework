@@ -19,6 +19,9 @@ source:
     - {name: amount, start: 7, length: 10}
   schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
   # optional, not set here:
+  #   quote: " | ' | none | double | single. Splits a control or inline recon line
+  #   escape: one character, or none ("" or '' writes the quote twice)
+  #   escape_any: true | false (default false). The bronze line stays as written
   #   volume: a volume of the raw schema
   #   expect_file: true | false (default true on a schedule)
   #   max_files_per_trigger: integer > 0

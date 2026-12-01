@@ -20,6 +20,8 @@ source:                                     # REQUIRED. The files: format and it
   raw_path: ledger/                         # REQUIRED here. Folder inside the volume; files go to <raw_path>/<grain>/
   format: json                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   # optional, not set here:
+  #   quote: ' | single (single-quoted strings) | ". none is refused
+  #   escape_any: true | false (default false). A backslash may precede any character
   #   volume: a volume of the raw schema
   #   expect_file: true | false (default true on a schedule)
   #   max_files_per_trigger: integer > 0

@@ -173,6 +173,27 @@ NOTES = {
 BARE = {"data", "source", "raw_to_bronze", "columns", "rules", "fixed_columns"}
 _LINE = re.compile(r"^(?P<indent> *)(?P<key>[a-z_]+):(?P<rest>.*)$")
 _WIDTH = 44
+_CSV_QUOTE = [
+    "quote: \" | ' | none | double | single. Omit and the reader keeps its default",
+    "escape: one character, or none (\"\" or '' writes the quote twice)",
+    "escape_any: true | false (default false). That character escapes the next character",
+]
+_TEXT_QUOTE = [
+    "quote: \" | ' | none | double | single. Splits a control or inline recon line",
+    "escape: one character, or none (\"\" or '' writes the quote twice)",
+    "escape_any: true | false (default false). The bronze line stays as written",
+]
+_STORED_QUOTE = [
+    "quote, escape, escape_any: refused. parquet, avro, and excel already hold the value",
+]
+_QUOTE_NOTES = {
+    "csv": _CSV_QUOTE,
+    "text": _TEXT_QUOTE,
+    "fixed_width": _TEXT_QUOTE,
+    "parquet": _STORED_QUOTE,
+    "avro": _STORED_QUOTE,
+    "excel": _STORED_QUOTE,
+}
 
 
 def _annotate(lines: list[str], fmt: str) -> list[str]:
@@ -188,6 +209,7 @@ def _annotate(lines: list[str], fmt: str) -> list[str]:
         out.append(line)
         if found and found["key"] == "schema_evolution" and len(found["indent"]) == 2:
             unset = [
+                *_QUOTE_NOTES[fmt],
                 "volume: a volume of the raw schema",
                 "expect_file: true | false (default true on a schedule)",
                 "max_files_per_trigger: integer > 0",

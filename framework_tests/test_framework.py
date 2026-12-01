@@ -321,6 +321,7 @@ def test_autoloader_options_omit_checkpoint_and_schema_location():
     assert "checkpoint" not in options
     assert options["rescuedDataColumn"] == "_rescued_data"
     assert options["cloudFiles.maxFilesPerTrigger"] == "1000"
+    assert "quote" not in options and "escape" not in options
     json_options = get_strategy("autoloader").options(
         config_from_document(_billing(format="json", delimiter=None))
     )
@@ -330,6 +331,44 @@ def test_autoloader_options_omit_checkpoint_and_schema_location():
     assert (
         get_strategy("autoloader").options(config_from_document(multiline))["multiLine"] == "true"
     )
+
+
+def test_quote_and_escape_are_reader_options_on_every_text_format():
+    quoted = _billing()
+    quoted["source_to_raw"]["source"]["quote"] = "'"
+    quoted["source_to_raw"]["source"]["escape"] = "\\"
+    config = config_from_document(quoted)
+    options = get_strategy("autoloader").options(config)
+    assert options["quote"] == "'" and options["escape"] == "\\"
+    again = config_from_document(config.canonical())
+    assert again.quote == "'" and again.escape == "\\"
+
+    bare = _billing()
+    bare["source_to_raw"]["source"]["quote"] = "none"
+    bare["source_to_raw"]["source"]["escape"] = "none"
+    bare_options = get_strategy("autoloader").options(config_from_document(bare))
+    assert bare_options["quote"] == "" and bare_options["escape"] == "\u0001"
+
+    copy = _billing(load_method="copy_into", dedup=False, watermark_column=None)
+    copy["source_to_raw"]["source"]["quote"] = "double"
+    copy_sql = get_strategy("copy_into").batch_sql(config_from_document(copy))[0]
+    assert "'quote' = '\"'" in copy_sql and "'escape' = '\\'" in copy_sql
+
+    lines = _ledger()
+    lines["source_to_raw"]["source"]["escape_any"] = True
+    assert "escape" not in get_strategy("ctas").batch_sql(config_from_document(lines))[0]
+
+    relaxed = _billing(format="json", delimiter=None)
+    relaxed["source_to_raw"]["source"]["quote"] = "single"
+    relaxed["source_to_raw"]["source"]["escape_any"] = True
+    json_options = get_strategy("autoloader").options(config_from_document(relaxed))
+    assert json_options["allowSingleQuotes"] == "true"
+    assert json_options["allowBackslashEscapingAnyCharacter"] == "true"
+
+    stored = _billing(format="parquet", delimiter=None)
+    stored["source_to_raw"]["source"]["quote"] = "double"
+    with pytest.raises(ConfigValidationError, match="already holds the value"):
+        config_from_document(stored)
 
 
 def test_copy_into_and_ctas_sql():

@@ -1067,6 +1067,53 @@ def test_an_acknowledgement_file_is_never_a_delivery(tmp_path, volume):
     assert found.has(volume / "inbound", "ti_1au.csv.ok")
 
 
+def test_quote_and_escape_change_how_a_line_is_split():
+    assert zip_ingest._split("'ACME|INC'|10.25", "|") == ["'ACME", "INC'", "10.25"]
+    assert zip_ingest._split("'ACME|INC'|10.25", "|", "'", "") == ["ACME|INC", "10.25"]
+    assert zip_ingest._split("ACME\\|INC|10.25", "|", None, "\\") == ["ACME|INC", "10.25"]
+
+
+def test_a_single_quoted_field_keeps_its_delimiter_and_is_still_written(tmp_path, volume):
+    source = ABS_ZIP.replace(
+        '  delimiter: "|"\n',
+        '  delimiter: "|"\n  quote: single\n  escape: none\n',
+    )
+    config = _local(_table(tmp_path, source), volume)
+    data = "thing_id|amount\n'ACME|INC'|10.25\n'BETA'|20.25\n"
+    path = _zip(volume / "inbound", "abs_1.zip", {"abs_01730.dat": data, "abs_01730.ctl": ABS_CTL})
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert outcome.status == "PROCESSED"
+    written = (volume / "things" / GRAIN / "abs_1.zip__abs_01730.dat").read_text()
+    assert "'ACME|INC'|10.25" in written
+
+
+def test_single_quoted_json_with_any_escape_is_summed(tmp_path, volume):
+    source = (
+        "  format: json\n"
+        "  quote: single\n"
+        "  escape_any: true\n"
+        "  zip:\n"
+        '    glob: "js_*.zip"\n'
+        '    members: "js_{token}.json"\n'
+        "    control:\n"
+        "      where: file\n"
+        '      file: "js_{token}.ctl"\n'
+        "      count: RECCOUNT\n"
+        "      sum: RECSUM\n"
+        "      sum_column: amount\n"
+        '      delimiter: "|"\n'
+    )
+    config = _local(_table(tmp_path, source), volume)
+    body = "{\"amount\": 10.25}\n{'note': 'a\\q', 'amount': 20.25}\n"
+    path = _zip(volume / "inbound", "js_1.zip", {"js_01730.json": body, "js_01730.ctl": ABS_CTL})
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert outcome.status == "PROCESSED"
+
+
 def test_a_zip_name_matches_in_any_case(tmp_path, volume):
     config = _local(_table(tmp_path, ABS_ZIP), volume)
     path = _zip(

@@ -12,6 +12,7 @@ from lakeflow_framework.config import (
     SRC_FILE_PATH,
     SRC_ROW_HASH,
     PipelineConfig,
+    reader_quote_escape,
 )
 
 # A trigger with no cap will list an entire backlog in one micro-batch.
@@ -108,6 +109,7 @@ class AutoLoader(LoadStrategy):
             if config.json_multiline:
                 options["multiLine"] = "true"
             options["mode"] = "PERMISSIVE"
+        options.update(_file_text_options(config))
         if config.file_format == "excel":
             options["headerRows"] = str(config.header_rows if config.header_rows is not None else 1)
             options["dataAddress"] = config.data_address or ""
@@ -142,6 +144,8 @@ class CopyInto(LoadStrategy):
             header = str(config.header).lower()
             pairs.append(f"'header' = '{header}'")
             pairs.append(f"'delimiter' = {_sql_string(config.delimiter)}")
+        for key, value in _file_text_options(config).items():
+            pairs.append(f"'{key}' = {_sql_string(value)}")
         format_options = ", ".join(pairs)
         return [
             " ".join(
@@ -167,6 +171,37 @@ class Ctas(LoadStrategy):
         return [f"CREATE OR REPLACE TABLE {target} AS SELECT {projection} FROM {reader}"]
 
 
+def _file_text_options(config: PipelineConfig) -> dict[str, str]:
+    """Quote and escape options the file reader understands. Empty when the spec sets none.
+
+    ``text`` and ``fixed_width`` keep the line as written, so they are not given these options;
+    their control line is split with the same quote and escape in the recon check. ``json`` uses
+    its own names: a single quote allows single-quoted strings, and ``escape_any`` allows a
+    backslash before any character.
+    """
+
+    if config.file_format in {"csv", "delimited"}:
+        quote, escape = reader_quote_escape(config)
+        options: dict[str, str] = {}
+        if quote is not None:
+            options["quote"] = quote
+        if escape == "":
+            # No escape character: a quote inside a field is written twice. An empty escape is
+            # rejected by the reader, so use the quote character, or a character that is not text.
+            options["escape"] = quote or "\u0001"
+        elif escape is not None:
+            options["escape"] = escape
+        return options
+    if config.file_format != "json":
+        return {}
+    options = {}
+    if config.quote == "'":
+        options["allowSingleQuotes"] = "true"
+    if config.escape_any:
+        options["allowBackslashEscapingAnyCharacter"] = "true"
+    return options
+
+
 def schema_hints(config: PipelineConfig) -> str:
     """Declared column types for Auto Loader. A value that does not parse goes to _rescued_data."""
 
@@ -187,6 +222,8 @@ def _read_files(config: PipelineConfig) -> str:
     if config.file_format in {"csv", "delimited"}:
         options.append(f"header => {str(config.header).lower()}")
         options.append(f"delimiter => {_sql_string(config.delimiter)}")
+    for key, value in _file_text_options(config).items():
+        options.append(f"{key} => {_sql_string(value)}")
     if config.file_format == "excel":
         options.append(f"headerRows => {config.header_rows}")
         options.append(f"dataAddress => {_sql_string(str(config.data_address))}")
