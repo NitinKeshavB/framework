@@ -1,12 +1,13 @@
-source_system: fmtdemo
-domain: finance
-owner: fmtdemo.owner@jll.com
-kind: sftp_files
+source_system: fmtdemo                      # REQUIRED. Equals the folder name
+domain: finance                             # REQUIRED. Identifier
+owner: fmtdemo.owner@jll.com                # REQUIRED. Email; the default technical_owner of every table
+kind: sftp_files                            # REQUIRED. sftp_files | sharepoint_files | database (cloud_files is frozen)
 
 raw_volume:
-  schema: fmtdemo_raw
-  volume: landing
+  schema: fmtdemo_raw                       # REQUIRED. Identifier of the raw schema
+  volume: landing                           # optional. Default volume for tables that name none. Identifier
 
-deliveries:
+deliveries:                                 # REQUIRED. At least one. Each takes exactly one of schedule | trigger
   daily:
-    schedule: "0 0 6 * * ?"
+    schedule: "0 0 6 * * ?"                 # a cron expression. Use schedule OR trigger, not both
+    # trigger: file_arrival                 # the other choice: fires when a file arrives. One volume per delivery

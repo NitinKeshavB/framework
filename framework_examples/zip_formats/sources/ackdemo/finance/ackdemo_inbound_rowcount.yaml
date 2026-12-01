@@ -15,32 +15,44 @@
 # fails a rule goes to the quarantine table; the file still loads. on_fail on a rule (or once on
 # raw_to_bronze) can instead drop, warn, or fail the file. Delete rules and quarantine when this
 # table should not quarantine.
-pipeline_id: ackdemo_inbound_rowcount
-domain: finance
-data_domain: ack_examples
-team: finance_squad
-technical_owner: ackdemo.owner@jll.com
-layer: bronze
-job_name: ackdemo_half_hourly
-delivery: half_hourly
-requested_by: finance
-data:
-  classification: internal
+pipeline_id: ackdemo_inbound_rowcount       # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: ack_examples                   # REQUIRED. Identifier
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: ackdemo.owner@jll.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+job_name: ackdemo_half_hourly               # optional. Must be <source_system>_<delivery>, or leave out
+delivery: half_hourly                       # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+requested_by: finance                       # optional. Must equal the folder the spec is in (finance/)
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
-source:
-  raw_path: rowcount/
-  format: parquet                           # csv | delimited | text | fixed_width | json | parquet | avro | excel
-  inbound:
-    glob: "ROWCOUNT_*.parquet"              # no acknowledge: processing starts when the file arrives
-    control: {where: none}                  # no recon record. The rows loaded are the recon
+source:                                     # REQUIRED. The files: format and its settings
+  raw_path: rowcount/                       # REQUIRED here. Folder inside the volume; files go to <raw_path>/<grain>/
+  format: parquet                           # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  inbound:                                  # optional. Each delivery is one plain data file. Needs glob; also control, acknowledge, folder, grain, on_fail. No members. Not with zip
+    glob: "ROWCOUNT_*.parquet"              # REQUIRED. Data file name: * and ?, no {token}, must not end .zip. The file keeps its name. no acknowledge: processing starts when the file arrives
+    control: {where: none}                  # optional. How the recon is found. Left out = where: none (the rows loaded are the recon). no recon record. The rows loaded are the recon
+      # optional, not set here:
+      #   next_run: proceed | hold (default proceed)
+    # optional, not set here:
+    #   folder: where deliveries land (default inbound; not starting _)
+    #   grain: day | minute | month (default from the delivery schedule)
+    #   on_fail: continue | block_zip (default continue)
+    #   acknowledge: {wait: 30m | 2h | 1d, of: delivery | control | data, suffix: .OK}
 
-raw_to_bronze:
-  bronze: {schema: ackdemo_bronze, table: rowcount}
-  columns:
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze: {schema: ackdemo_bronze, table: rowcount}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  columns:                                  # optional list. Each: name REQUIRED, type (default string), description, classification, pii
     - {name: record_id, type: string}
     - {name: amount, type: "decimal(18,2)"}
-  rules:
+  rules:                                    # optional list. Each: name REQUIRED (unique), expression REQUIRED (true for a good row), on_fail, enabled
     - {name: record_id_present, expression: "record_id IS NOT NULL AND length(trim(record_id)) > 0"}
     - {name: amount_not_negative, expression: "amount >= 0"}
 
-quarantine: {schema: ackdemo_quarantine, table: rowcount_qrntn}
+quarantine: {schema: ackdemo_quarantine, table: rowcount_qrntn}  # optional {schema, table, description}. Omitted: no quarantine unless rules exist

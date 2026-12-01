@@ -5,29 +5,42 @@
 # Nothing is waited for. There is no recon record and no sum. The ledger recon_count is the number
 # of rows read. Use ackdemo_inbound_rowcount for the same load as parquet (or any other format)
 # with quarantine rules. Add control or acknowledge only when the sender gives them.
-pipeline_id: ackdemo_inbound_regular
-domain: finance
-data_domain: ack_examples
-team: finance_squad
-technical_owner: ackdemo.owner@jll.com
-layer: bronze
-job_name: ackdemo_half_hourly
-delivery: half_hourly
-requested_by: finance
-data:
-  classification: internal
+pipeline_id: ackdemo_inbound_regular        # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: ack_examples                   # REQUIRED. Identifier
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: ackdemo.owner@jll.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+job_name: ackdemo_half_hourly               # optional. Must be <source_system>_<delivery>, or leave out
+delivery: half_hourly                       # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+requested_by: finance                       # optional. Must equal the folder the spec is in (finance/)
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
-source:
-  raw_path: broker_plain/
-  format: csv
-  delimiter: ","
-  inbound:
-    glob: "BROKER_*.csv"                    # the data file's name. No control, no acknowledge
+source:                                     # REQUIRED. The files: format and its settings
+  raw_path: broker_plain/                   # REQUIRED here. Folder inside the volume; files go to <raw_path>/<grain>/
+  format: csv                               # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: ","                            # REQUIRED for csv and delimited. At most 3 characters, no quote
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  #   infer_schema: typed | strings (only with no declared columns)
+  #   header: true | false (default true)
+  inbound:                                  # optional. Each delivery is one plain data file. Needs glob; also control, acknowledge, folder, grain, on_fail. No members. Not with zip
+    glob: "BROKER_*.csv"                    # REQUIRED. Data file name: * and ?, no {token}, must not end .zip. The file keeps its name. the data file's name. No control, no acknowledge
+    # optional, not set here:
+    #   folder: where deliveries land (default inbound; not starting _)
+    #   grain: day | minute | month (default from the delivery schedule)
+    #   on_fail: continue | block_zip (default continue)
+    #   control: {where: file | inline | none}; left out = where: none
+    #   acknowledge: {wait: 30m | 2h | 1d, of: delivery | control | data, suffix: .OK}
 
-raw_to_bronze:
-  bronze: {schema: ackdemo_bronze, table: broker_plain}
-  columns:
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze: {schema: ackdemo_bronze, table: broker_plain}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  columns:                                  # optional list. Each: name REQUIRED, type (default string), description, classification, pii
     - {name: broker_id, type: string}
     - {name: amount, type: "decimal(18,2)"}
 
-quarantine: {schema: ackdemo_quarantine}
+quarantine: {schema: ackdemo_quarantine}    # optional {schema, table, description}. Omitted: no quarantine unless rules exist

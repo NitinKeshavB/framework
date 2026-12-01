@@ -1,32 +1,44 @@
 # avro files; rules, on_fail fail: one bad row blocks its whole file; bad rows go to quarantine.
 # schema_evolution: rescue. A column the file has and the table does not:
 #   kept in _rescued_data, the row loads, the file shows WARNING.
-pipeline_id: fmtdemo_avro_rules_fail_rescue
-domain: finance
-data_domain: format_matrix
-team: finance_squad
-technical_owner: fmtdemo.owner@jll.com
-layer: bronze
-job_name: fmtdemo_daily
-delivery: daily
-requested_by: finance
-data:
-  classification: internal
+pipeline_id: fmtdemo_avro_rules_fail_rescue  # REQUIRED. Starts with the source system name (fmtdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: format_matrix                  # REQUIRED. Identifier
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: fmtdemo.owner@jll.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+job_name: fmtdemo_daily                     # optional. Must be <source_system>_<delivery>, or leave out
+delivery: daily                             # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+requested_by: finance                       # optional. Must equal the folder the spec is in (finance/)
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
-source:
-  raw_path: avro_rules_fail_rescue/
-  format: avro
-  path_glob: "*.avro"
-  schema_evolution: rescue
+source:                                     # REQUIRED. The files: format and its settings
+  raw_path: avro_rules_fail_rescue/         # optional. Folder inside the volume the files are read from; omitted: the volume itself
+  format: avro                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  path_glob: "*.avro"                       # optional. File name pattern: * and ? only (a glob, not a regex). No [ ] { } or /
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none. Not add_new_columns for fixed_width or text
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  #   zip: {glob, members, control}; see framework_examples/zip_formats
 
-raw_to_bronze:
-  bronze: {schema: fmtdemo_bronze, table: avro_rules_fail_rescue}
-  columns:
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze: {schema: fmtdemo_bronze, table: avro_rules_fail_rescue}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  columns:                                  # optional list. Each: name REQUIRED, type (default string), description, classification, pii
     - {name: record_id, type: "string"}
     - {name: amount, type: "decimal(18,2)"}
-  rules:
+  rules:                                    # optional list. Each: name REQUIRED (unique), expression REQUIRED (true for a good row), on_fail, enabled
     - {name: record_id_present, expression: "record_id IS NOT NULL AND length(trim(record_id)) > 0"}
     - {name: amount_not_negative, expression: "amount >= 0"}
-  on_fail: fail
+  on_fail: fail                             # optional. quarantine (default) | drop | warn | fail. Needs rules; not also on a rule
 
-quarantine: {schema: fmtdemo_quarantine}
+quarantine: {schema: fmtdemo_quarantine}    # optional {schema, table, description}. Omitted: no quarantine unless rules exist
+
+# optional under raw_to_bronze, not set here:
+#   load_type: append (default) | scd1 | scd2 | full_refresh. A zip table must be append
+#   primary_keys, watermark_column: REQUIRED for scd1 and scd2
+#   delete_when: scd1 only. A SQL condition; a matching row is flagged _is_deleted
+#   bronze.cluster_by: up to 4 columns; _ingest_timestamp is always first

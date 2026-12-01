@@ -19,6 +19,7 @@ Raw schema: `abs_raw`. Files land in a volume here as delivered, and bronze read
 | daily | cron `0 0 2 * * ?` |
 | evening | cron `0 0 18 * * ?` |
 | tax_evening | cron `0 0 18 * * ?` |
+| zip_tax_evening | cron `0 0 18 * * ?` |
 
 | Table | Delivery | Requested by | Reads | Load | Bronze | Technical owner |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -31,6 +32,7 @@ flowchart LR
   abs_daily{{daily}}
   abs_evening{{evening}}
   abs_tax_evening{{tax_evening}}
+  abs_zip_tax_evening{{zip_tax_evening}}
   abs_evening -->|fdh| abs_accounting[abs_accounting]
   abs_accounting --> abs_bronze_accounting_abs[abs_bronze.accounting_abs]
   abs_daily -->|fdh| abs_gl[abs_gl]

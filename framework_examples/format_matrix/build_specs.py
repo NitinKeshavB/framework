@@ -7,6 +7,7 @@ so change the matrix here, never by hand in a spec.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parent / "sources" / "fmtdemo" / "finance"
@@ -133,7 +134,80 @@ def _spec(fmt: str, style: str, evolution: str) -> str:
             lines.append(f"  on_fail: {action}")
     if style in ("quarblock", "rules_fail", "rules_mixed"):
         lines += ["", "quarantine: {schema: fmtdemo_quarantine}"]
-    return "\n".join(lines) + "\n"
+    return "\n".join(_annotate(lines, fmt)) + "\n"
+
+
+NOTES = {
+    0: {
+        "pipeline_id": "REQUIRED. Starts with the source system name (fmtdemo_); unique; letters, digits, _",
+        "domain": "REQUIRED. Inherited from source.yaml when omitted. Identifier",
+        "data_domain": "REQUIRED. Identifier",
+        "team": "REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier",
+        "technical_owner": "REQUIRED. Inherited from the source owner when omitted. Email",
+        "layer": "optional. bronze (the only layer)",
+        "job_name": "optional. Must be <source_system>_<delivery>, or leave out",
+        "delivery": "REQUIRED when source.yaml has more than one delivery. A name under deliveries",
+        "requested_by": "optional. Must equal the folder the spec is in (finance/)",
+        "data": "REQUIRED. classification is required; pii is optional",
+        "source": "REQUIRED. The files: format and its settings",
+        "raw_to_bronze": "REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...",
+        "quarantine": "optional {schema, table, description}. Omitted: no quarantine unless rules exist",
+    },
+    2: {
+        "classification": "REQUIRED. internal | confidential | highly_confidential",
+        "raw_path": "optional. Folder inside the volume the files are read from; omitted: the volume itself",
+        "format": "REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel",
+        "delimiter": "REQUIRED for csv and delimited. At most 3 characters, no quote",
+        "header": "optional. true (default) | false",
+        "fixed_columns": "REQUIRED for fixed_width. Each: name, start (from 1), length",
+        "header_rows": "REQUIRED for excel. 0 | 1",
+        "data_address": "REQUIRED for excel. Sheet and first cell",
+        "path_glob": "optional. File name pattern: * and ? only (a glob, not a regex). No [ ] { } or /",
+        "schema_evolution": "optional. rescue (default) | add_new_columns | fail | none. Not add_new_columns for fixed_width or text",
+        "bronze": "optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)",
+        "columns": "optional list. Each: name REQUIRED, type (default string), description, classification, pii",
+        "rules": "optional list. Each: name REQUIRED (unique), expression REQUIRED (true for a good row), on_fail, enabled",
+        "on_fail": "optional. quarantine (default) | drop | warn | fail. Needs rules; not also on a rule",
+    },
+}
+BARE = {"data", "source", "raw_to_bronze", "columns", "rules", "fixed_columns"}
+_LINE = re.compile(r"^(?P<indent> *)(?P<key>[a-z_]+):(?P<rest>.*)$")
+_WIDTH = 44
+
+
+def _annotate(lines: list[str], fmt: str) -> list[str]:
+    """A comment on each field: its allowed values and whether it is required."""
+
+    out: list[str] = []
+    for line in lines:
+        found = _LINE.match(line)
+        note = found and NOTES.get(len(found["indent"]), {}).get(found["key"])
+        if note and (found["rest"].strip() or found["key"] in BARE):
+            # two spaces at least: a # with none is part of a plain value, not a comment
+            line = f"{line.ljust(_WIDTH - 2)}  # {note}"
+        out.append(line)
+        if found and found["key"] == "schema_evolution" and len(found["indent"]) == 2:
+            unset = [
+                "volume: a volume of the raw schema",
+                "expect_file: true | false (default true on a schedule)",
+                "max_files_per_trigger: integer > 0",
+                "file_events: true | false (default false)",
+            ]
+            if fmt == "csv":
+                unset.append("infer_schema: typed | strings (only with no declared columns)")
+            if fmt in ("text", "fixed_width"):
+                unset.append("header: true | false (default true)")
+            unset.append("zip: {glob, members, control}; see framework_examples/zip_formats")
+            out += ["  # optional, not set here:", *(f"  #   {item}" for item in unset)]
+    out += [
+        "",
+        "# optional under raw_to_bronze, not set here:",
+        "#   load_type: append (default) | scd1 | scd2 | full_refresh. A zip table must be append",
+        "#   primary_keys, watermark_column: REQUIRED for scd1 and scd2",
+        "#   delete_when: scd1 only. A SQL condition; a matching row is flagged _is_deleted",
+        "#   bronze.cluster_by: up to 4 columns; _ingest_timestamp is always first",
+    ]
+    return out
 
 
 def matrix() -> dict[str, str]:

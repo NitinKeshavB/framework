@@ -9,42 +9,57 @@
 # (archive: waiting: ...). 2h after the zip arrived without it: FAILED (archive: acknowledgement
 # missing: ...) and the zip goes to _failed/. The row count must equal RECCOUNT and the sum of
 # TWBTRG must equal RECSUM; a .dat without a TWBTRG column fails the whole zip before anything loads.
-pipeline_id: ackdemo_bpc_ctl_ok
-domain: finance
-data_domain: ack_examples
-team: finance_squad
-technical_owner: ackdemo.owner@jll.com
-layer: bronze
-job_name: ackdemo_half_hourly
-delivery: half_hourly
-requested_by: finance
-data:
-  classification: internal
+pipeline_id: ackdemo_bpc_ctl_ok             # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: ack_examples                   # REQUIRED. Identifier
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: ackdemo.owner@jll.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+job_name: ackdemo_half_hourly               # optional. Must be <source_system>_<delivery>, or leave out
+delivery: half_hourly                       # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+requested_by: finance                       # optional. Must equal the folder the spec is in (finance/)
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
-source:
+source:                                     # REQUIRED. The files: format and its settings
   raw_path: bpc/                            # REQUIRED. Members go to <raw_path>/<grain>/<zip>__<member>
-  format: delimited
-  delimiter: "|"
-  header: true
-  zip:
+  format: delimited                         # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: "|"                            # REQUIRED for csv and delimited. At most 3 characters, no quote
+  header: true                              # optional. true (default) | false
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  #   infer_schema: typed | strings (only with no declared columns)
+  zip:                                      # optional. Each delivery is a zip. Needs glob and members; also control, acknowledge, folder, grain, on_fail. Not with inbound
     glob: "BPC_GRP_*.ZIP"                   # REQUIRED. The zip's name; matched in its case
     members: "BCAB_GRP_PRD_{token}.dat"     # REQUIRED. {token} pairs each .dat with its .ctl
     control:                                # optional. Here: one control file per data file
-      where: file
-      file: "BCAB_GRP_PRD_{token}.ctl"
-      count: RECCOUNT                       # header name in the .ctl
-      sum: RECSUM                           # header name in the .ctl
-      sum_column: TWBTRG                    # NUM(15,2) amount summed against RECSUM. Must be in every .dat
-      delimiter: "|"
+      where: file                           # REQUIRED within control. file | inline | none
+      file: "BCAB_GRP_PRD_{token}.ctl"      # REQUIRED if where=file; not allowed otherwise. {token} pairs it with its data file
+      count: RECCOUNT                       # REQUIRED if where=file or inline. Header name (file); field number or header (inline). header name in the .ctl
+      sum: RECSUM                           # optional; needs sum_column. Same form as count. header name in the .ctl
+      sum_column: TWBTRG                    # needed with sum. A column declared under raw_to_bronze.columns. NUM(15,2) amount summed against RECSUM. Must be in every .dat
+      delimiter: "|"                        # optional. Splits the control file or line. At most 3 characters
+      # optional, not set here:
+      #   file_column: control header holding the data file name
+      #   next_run: proceed | hold (default proceed)
     acknowledge:                            # optional. Leave out and nothing waits
-      of: control                           # one <control file>.OK per .ctl in the zip
+      of: control                           # optional. delivery (default) | control | data. inbound takes delivery only; control needs control.where file. one <control file>.OK per .ctl in the zip
       wait: 2h                              # REQUIRED. From the zip's arrival: 30m | 2h | 1d
+      # optional, not set here:
+      #   suffix: the companion file's ending (default .OK)
+    # optional, not set here:
+    #   folder: where deliveries land (default inbound; not starting _)
+    #   grain: day | minute | month (default from the delivery schedule)
+    #   on_fail: continue | block_zip (default continue)
 
-raw_to_bronze:
-  bronze: {schema: ackdemo_bronze, table: bpc}
-  columns:
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze: {schema: ackdemo_bronze, table: bpc}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  columns:                                  # optional list. Each: name REQUIRED, type (default string), description, classification, pii
     - {name: SALES_UNIT, type: string}
     - {name: PRODUCT_CODE, type: string}
     - {name: TWBTRG, type: "decimal(15,2)"}
 
-quarantine: {schema: ackdemo_quarantine}
+quarantine: {schema: ackdemo_quarantine}    # optional {schema, table, description}. Omitted: no quarantine unless rules exist

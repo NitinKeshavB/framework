@@ -1,30 +1,43 @@
 # json files in a zip; recon: no recon record: the rows loaded are the recon.
-pipeline_id: zipdemo_json_none
-domain: finance
-data_domain: zip_examples
-team: finance_squad
-technical_owner: zipdemo.owner@jll.com
-layer: bronze
-job_name: zipdemo_daily
-delivery: daily
-requested_by: finance
-data:
-  classification: internal
+pipeline_id: zipdemo_json_none              # REQUIRED. Starts with the source system name (zipdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: zip_examples                   # REQUIRED. Identifier
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: zipdemo.owner@jll.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+job_name: zipdemo_daily                     # optional. Must be <source_system>_<delivery>, or leave out
+delivery: daily                             # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+requested_by: finance                       # optional. Must equal the folder the spec is in (finance/)
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
 source:
   raw_path: json_none/                      # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
   format: json                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  #   infer_schema: typed | strings (only with no declared columns)
+  #   multiline: true | false (default false)
   zip:                                      # REQUIRED for a zipped table. Needs glob and members. Append loads only
     glob: "JSON_NONE_*.zip"                 # REQUIRED. Archive name: * and ?, ends .zip, no {token}
     members: "json_*.json"                  # REQUIRED. Data file name in the zip: * and ?, {token} at most once
+    # optional, not set here:
+    #   folder: where zips land (default inbound; not starting _)
+    #   grain: day | minute | month (default from the delivery schedule)
+    #   on_fail: continue | block_zip (default continue)
     control:                                # optional; left out = where: none. where says how the recon is read
       where: none                           # REQUIRED. file | inline | none
+      # optional, not set here:
+      #   next_run: proceed | hold (default proceed)
 
-raw_to_bronze:
-  bronze: {schema: zipdemo_bronze, table: json_none}
-  columns:
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze: {schema: zipdemo_bronze, table: json_none}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  columns:                                  # optional list. Each: name REQUIRED, type (default string), description, classification, pii. Declare sum_column here
     - {name: record_id, type: string}
     - {name: amount, type: "decimal(18,2)"}
 
-quarantine: {schema: zipdemo_quarantine}
+quarantine: {schema: zipdemo_quarantine}    # optional {schema, table, description}. Omitted: no quarantine unless rules exist

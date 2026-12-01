@@ -2,35 +2,48 @@
 # as soon as it lands, its header line is left out, and its count is checked after load.
 #
 #   inbound/GL_20261101.txt                        H 2  then fixed-width rows
-pipeline_id: ackdemo_inbound_fixed_first
-domain: finance
-data_domain: ack_examples
-team: finance_squad
-technical_owner: ackdemo.owner@jll.com
-layer: bronze
-job_name: ackdemo_half_hourly
-delivery: half_hourly
-requested_by: finance
-data:
-  classification: internal
+pipeline_id: ackdemo_inbound_fixed_first    # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: ack_examples                   # REQUIRED. Identifier
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: ackdemo.owner@jll.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+job_name: ackdemo_half_hourly               # optional. Must be <source_system>_<delivery>, or leave out
+delivery: half_hourly                       # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+requested_by: finance                       # optional. Must equal the folder the spec is in (finance/)
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
-source:
-  raw_path: gl/
-  format: fixed_width
-  fixed_columns:
+source:                                     # REQUIRED. The files: format and its settings
+  raw_path: gl/                             # REQUIRED here. Folder inside the volume; files go to <raw_path>/<grain>/
+  format: fixed_width                       # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  fixed_columns:                            # REQUIRED for fixed_width. Each: name, start (from 1), length
     - {name: entry_id, start: 1, length: 6}
     - {name: amount, start: 7, length: 10}
-  inbound:
-    glob: "GL_*.txt"
-    control:
-      where: inline
-      line: first
-      count: 2                              # field 2 of the first line, split on spaces
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  #   header: true | false (default true)
+  inbound:                                  # optional. Each delivery is one plain data file. Needs glob; also control, acknowledge, folder, grain, on_fail. No members. Not with zip
+    glob: "GL_*.txt"                        # REQUIRED. Data file name: * and ?, no {token}, must not end .zip. The file keeps its name
+    control:                                # optional. How the recon is found. Left out = where: none (the rows loaded are the recon)
+      where: inline                         # REQUIRED within control. inline | none (file is refused: no zip to hold a control file)
+      line: first                           # REQUIRED if where=inline; not allowed otherwise. first | last
+      count: 2                              # REQUIRED if where=file or inline. Header name (file); field number or header (inline). field 2 of the first line, split on spaces
+      # optional, not set here:
+      #   next_run: proceed | hold (default proceed)
+    # optional, not set here:
+    #   folder: where deliveries land (default inbound; not starting _)
+    #   grain: day | minute | month (default from the delivery schedule)
+    #   on_fail: continue | block_zip (default continue)
+    #   acknowledge: {wait: 30m | 2h | 1d, of: delivery | control | data, suffix: .OK}
 
-raw_to_bronze:
-  bronze: {schema: ackdemo_bronze, table: gl}
-  columns:
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze: {schema: ackdemo_bronze, table: gl}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  columns:                                  # optional list. Each: name REQUIRED, type (default string), description, classification, pii
     - {name: entry_id, type: string}
     - {name: amount, type: "decimal(18,2)"}
 
-quarantine: {schema: ackdemo_quarantine}
+quarantine: {schema: ackdemo_quarantine}    # optional {schema, table, description}. Omitted: no quarantine unless rules exist

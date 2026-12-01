@@ -5,31 +5,45 @@
 #
 # inbound (instead of zip) moves the file into <raw_path>/<grain>/TI_20261101060000AU.csv: a
 # rename, no copy. The .OK moves to _unpacked/<grain>/ and the ledger row says "acknowledged by".
-pipeline_id: ackdemo_ti_csv_ok
-domain: finance
-data_domain: ack_examples
-team: finance_squad
-technical_owner: ackdemo.owner@jll.com
-layer: bronze
-job_name: ackdemo_half_hourly
-delivery: half_hourly
-requested_by: finance
-data:
-  classification: internal
+pipeline_id: ackdemo_ti_csv_ok              # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: ack_examples                   # REQUIRED. Identifier
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: ackdemo.owner@jll.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+job_name: ackdemo_half_hourly               # optional. Must be <source_system>_<delivery>, or leave out
+delivery: half_hourly                       # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+requested_by: finance                       # optional. Must equal the folder the spec is in (finance/)
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
-source:
-  raw_path: ti_au/
-  format: csv
-  delimiter: ","
-  inbound:                                  # plain files: glob, folder, grain, on_fail, control, acknowledge
+source:                                     # REQUIRED. The files: format and its settings
+  raw_path: ti_au/                          # REQUIRED here. Folder inside the volume; files go to <raw_path>/<grain>/
+  format: csv                               # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: ","                            # REQUIRED for csv and delimited. At most 3 characters, no quote
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  #   infer_schema: typed | strings (only with no declared columns)
+  #   header: true | false (default true)
+  inbound:                                  # optional. Each delivery is one plain data file. Needs glob; also control, acknowledge, folder, grain, on_fail. No members. Not with zip. plain files: glob, folder, grain, on_fail, control, acknowledge
     glob: "TI_*AU.csv"                      # REQUIRED. The data file's name. Not .zip, no {token}
-    acknowledge:
-      wait: 2h                              # TI_<...>AU.csv.OK within 2h of the csv
+    acknowledge:                            # optional. Wait for a companion file <name>.OK before taking the delivery. Left out = nothing waits
+      wait: 2h                              # REQUIRED. How long to wait from arrival, then FAILED: <n>s|m|h|d, n > 0 (30m, 2h, 1d). TI_<...>AU.csv.OK within 2h of the csv
+      # optional, not set here:
+      #   suffix: the companion file's ending (default .OK)
+    # optional, not set here:
+    #   folder: where deliveries land (default inbound; not starting _)
+    #   grain: day | minute | month (default from the delivery schedule)
+    #   on_fail: continue | block_zip (default continue)
+    #   control: {where: file | inline | none}; left out = where: none
 
-raw_to_bronze:
-  bronze: {schema: ackdemo_bronze, table: ti_au}
-  columns:
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze: {schema: ackdemo_bronze, table: ti_au}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  columns:                                  # optional list. Each: name REQUIRED, type (default string), description, classification, pii
     - {name: txn_id, type: string}
     - {name: amount, type: "decimal(18,2)"}
 
-quarantine: {schema: ackdemo_quarantine}
+quarantine: {schema: ackdemo_quarantine}    # optional {schema, table, description}. Omitted: no quarantine unless rules exist

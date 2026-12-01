@@ -5,39 +5,54 @@
 #   inbound/policy_01.csv.OK                       one per data file in the zip
 #
 # The trailer is left out of the file loaded; its count and premium total are checked after load.
-pipeline_id: ackdemo_zip_data_ok
-domain: finance
-data_domain: ack_examples
-team: finance_squad
-technical_owner: ackdemo.owner@jll.com
-layer: bronze
-job_name: ackdemo_half_hourly
-delivery: half_hourly
-requested_by: finance
-data:
-  classification: internal
+pipeline_id: ackdemo_zip_data_ok            # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: ack_examples                   # REQUIRED. Identifier
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: ackdemo.owner@jll.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+job_name: ackdemo_half_hourly               # optional. Must be <source_system>_<delivery>, or leave out
+delivery: half_hourly                       # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+requested_by: finance                       # optional. Must equal the folder the spec is in (finance/)
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
-source:
-  raw_path: policy/
-  format: csv
-  delimiter: ","
-  zip:
-    glob: "POLICY_*.zip"
-    members: "policy_*.csv"
-    control:
-      where: inline                         # the recon is a line of the data file
-      line: last                            # first | last
-      count: 2                              # field 2 of the trailer, counting from 1
-      sum: 3
-      sum_column: premium                   # must be in the csv header
-    acknowledge:
-      of: data                              # <data file>.OK for every data file in the zip
-      wait: 90m
+source:                                     # REQUIRED. The files: format and its settings
+  raw_path: policy/                         # REQUIRED here. Folder inside the volume; files go to <raw_path>/<grain>/
+  format: csv                               # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: ","                            # REQUIRED for csv and delimited. At most 3 characters, no quote
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  #   infer_schema: typed | strings (only with no declared columns)
+  #   header: true | false (default true)
+  zip:                                      # optional. Each delivery is a zip. Needs glob and members; also control, acknowledge, folder, grain, on_fail. Not with inbound
+    glob: "POLICY_*.zip"                    # REQUIRED. Zip name: * and ?, ends .zip in any case, no {token}
+    members: "policy_*.csv"                 # REQUIRED. Data file name in the zip: * and ?, {token} at most once to pair a control file
+    control:                                # optional. How the recon is found. Left out = where: none (the rows loaded are the recon)
+      where: inline                         # REQUIRED within control. file | inline | none. the recon is a line of the data file
+      line: last                            # REQUIRED if where=inline; not allowed otherwise. first | last
+      count: 2                              # REQUIRED if where=file or inline. Header name (file); field number or header (inline). field 2 of the trailer, counting from 1
+      sum: 3                                # optional; needs sum_column. Same form as count
+      sum_column: premium                   # needed with sum. A column declared under raw_to_bronze.columns. must be in the csv header
+      # optional, not set here:
+      #   next_run: proceed | hold (default proceed)
+    acknowledge:                            # optional. Wait for a companion file <name>.OK before taking the delivery. Left out = nothing waits
+      of: data                              # optional. delivery (default) | control | data. inbound takes delivery only; control needs control.where file. <data file>.OK for every data file in the zip
+      wait: 90m                             # REQUIRED. How long to wait from arrival, then FAILED: <n>s|m|h|d, n > 0 (30m, 2h, 1d)
+      # optional, not set here:
+      #   suffix: the companion file's ending (default .OK)
+    # optional, not set here:
+    #   folder: where deliveries land (default inbound; not starting _)
+    #   grain: day | minute | month (default from the delivery schedule)
+    #   on_fail: continue | block_zip (default continue)
 
-raw_to_bronze:
-  bronze: {schema: ackdemo_bronze, table: policy}
-  columns:
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze: {schema: ackdemo_bronze, table: policy}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  columns:                                  # optional list. Each: name REQUIRED, type (default string), description, classification, pii
     - {name: policy_id, type: string}
     - {name: premium, type: "decimal(18,2)"}
 
-quarantine: {schema: ackdemo_quarantine}
+quarantine: {schema: ackdemo_quarantine}    # optional {schema, table, description}. Omitted: no quarantine unless rules exist

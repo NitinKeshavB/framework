@@ -1,30 +1,43 @@
 # text files; rules with their own on_fail: the first quarantines, the second blocks the file.
 # schema_evolution: rescue. A column the file has and the table does not:
 #   kept in _rescued_data, the row loads, the file shows WARNING.
-pipeline_id: fmtdemo_text_rules_mixed_rescue
-domain: finance
-data_domain: format_matrix
-team: finance_squad
-technical_owner: fmtdemo.owner@jll.com
-layer: bronze
-job_name: fmtdemo_daily
-delivery: daily
-requested_by: finance
-data:
-  classification: internal
+pipeline_id: fmtdemo_text_rules_mixed_rescue  # REQUIRED. Starts with the source system name (fmtdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: format_matrix                  # REQUIRED. Identifier
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: fmtdemo.owner@jll.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+job_name: fmtdemo_daily                     # optional. Must be <source_system>_<delivery>, or leave out
+delivery: daily                             # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+requested_by: finance                       # optional. Must equal the folder the spec is in (finance/)
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
-source:
-  raw_path: text_rules_mixed_rescue/
-  format: text
-  path_glob: "*.txt"
-  schema_evolution: rescue
+source:                                     # REQUIRED. The files: format and its settings
+  raw_path: text_rules_mixed_rescue/        # optional. Folder inside the volume the files are read from; omitted: the volume itself
+  format: text                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  path_glob: "*.txt"                        # optional. File name pattern: * and ? only (a glob, not a regex). No [ ] { } or /
+  schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none. Not add_new_columns for fixed_width or text
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  #   header: true | false (default true)
+  #   zip: {glob, members, control}; see framework_examples/zip_formats
 
-raw_to_bronze:
-  bronze: {schema: fmtdemo_bronze, table: text_rules_mixed_rescue}
-  columns:
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze: {schema: fmtdemo_bronze, table: text_rules_mixed_rescue}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  columns:                                  # optional list. Each: name REQUIRED, type (default string), description, classification, pii
     - {name: value, type: "string"}
-  rules:
+  rules:                                    # optional list. Each: name REQUIRED (unique), expression REQUIRED (true for a good row), on_fail, enabled
     - {name: value_present, expression: "value IS NOT NULL AND length(trim(value)) > 0", on_fail: quarantine}
     - {name: value_not_too_long, expression: "length(value) <= 200", on_fail: fail}
 
-quarantine: {schema: fmtdemo_quarantine}
+quarantine: {schema: fmtdemo_quarantine}    # optional {schema, table, description}. Omitted: no quarantine unless rules exist
+
+# optional under raw_to_bronze, not set here:
+#   load_type: append (default) | scd1 | scd2 | full_refresh. A zip table must be append
+#   primary_keys, watermark_column: REQUIRED for scd1 and scd2
+#   delete_when: scd1 only. A SQL condition; a matching row is flagged _is_deleted
+#   bronze.cluster_by: up to 4 columns; _ingest_timestamp is always first

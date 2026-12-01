@@ -1,12 +1,12 @@
-source_system: zipdemo
-domain: finance
-owner: zipdemo.owner@jll.com
-kind: sftp_files
+source_system: zipdemo                      # REQUIRED. Equals the folder name
+domain: finance                             # REQUIRED. Identifier
+owner: zipdemo.owner@jll.com                # REQUIRED. Email; the default technical_owner of every table
+kind: sftp_files                            # REQUIRED. sftp_files | sharepoint_files | database (cloud_files is frozen)
 
 # Zips land in <volume>/inbound/. The job extracts each one into <raw_path>/<grain>/ first.
 raw_volume:
-  schema: zipdemo_raw
-  volume: landing
+  schema: zipdemo_raw                       # REQUIRED. Identifier of the raw schema
+  volume: landing                           # optional. Default volume for tables that name none. Identifier
 
 # Runs once a day, so every table's grain folder is yyyymmdd. A schedule that runs more than once
 # a day, or trigger: file_arrival, gives yyyymmddhhmi; once a month gives yyyymm.

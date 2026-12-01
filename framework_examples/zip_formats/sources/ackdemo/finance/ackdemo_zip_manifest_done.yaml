@@ -4,41 +4,55 @@
 #     ledger_a.json, ledger_b.json                 json lines
 #     ledger.ctl                                   FILE_NAME|RECCOUNT|RECSUM, a row per data file
 #   inbound/LEDGER_20261101.zip.done               a sender that writes .done instead of .OK
-pipeline_id: ackdemo_zip_manifest_done
-domain: finance
-data_domain: ack_examples
-team: finance_squad
-technical_owner: ackdemo.owner@jll.com
-layer: bronze
-job_name: ackdemo_half_hourly
-delivery: half_hourly
-requested_by: finance
-data:
-  classification: internal
+pipeline_id: ackdemo_zip_manifest_done      # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: ack_examples                   # REQUIRED. Identifier
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: ackdemo.owner@jll.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+job_name: ackdemo_half_hourly               # optional. Must be <source_system>_<delivery>, or leave out
+delivery: half_hourly                       # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+requested_by: finance                       # optional. Must equal the folder the spec is in (finance/)
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
-source:
-  raw_path: ledger/
-  format: json
-  zip:
-    glob: "LEDGER_*.zip"
-    members: "ledger_*.json"
-    on_fail: block_zip                      # one failed file takes the whole zip out
-    control:
-      where: file
-      file: "ledger.ctl"
-      file_column: FILE_NAME                # the manifest row's data file name
-      count: RECCOUNT
-      sum: RECSUM
-      sum_column: amount                    # read from the first json record of each file
-      delimiter: "|"
-    acknowledge:
-      wait: 4h
-      suffix: .done                         # default .OK. Starts with ".", at most 10 characters
+source:                                     # REQUIRED. The files: format and its settings
+  raw_path: ledger/                         # REQUIRED here. Folder inside the volume; files go to <raw_path>/<grain>/
+  format: json                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  #   infer_schema: typed | strings (only with no declared columns)
+  #   multiline: true | false (default false)
+  zip:                                      # optional. Each delivery is a zip. Needs glob and members; also control, acknowledge, folder, grain, on_fail. Not with inbound
+    glob: "LEDGER_*.zip"                    # REQUIRED. Zip name: * and ?, ends .zip in any case, no {token}
+    members: "ledger_*.json"                # REQUIRED. Data file name in the zip: * and ?, {token} at most once to pair a control file
+    on_fail: block_zip                      # optional. continue (default) | block_zip. block_zip: one failed file takes the whole delivery out. one failed file takes the whole zip out
+    control:                                # optional. How the recon is found. Left out = where: none (the rows loaded are the recon)
+      where: file                           # REQUIRED within control. file | inline | none
+      file: "ledger.ctl"                    # REQUIRED if where=file; not allowed otherwise. {token} pairs it with its data file
+      file_column: FILE_NAME                # needed when one control file covers several data files (a row per file). the manifest row's data file name
+      count: RECCOUNT                       # REQUIRED if where=file or inline. Header name (file); field number or header (inline)
+      sum: RECSUM                           # optional; needs sum_column. Same form as count
+      sum_column: amount                    # needed with sum. A column declared under raw_to_bronze.columns. read from the first json record of each file
+      delimiter: "|"                        # optional. Splits the control file or line. At most 3 characters
+      # optional, not set here:
+      #   next_run: proceed | hold (default proceed)
+    acknowledge:                            # optional. Wait for a companion file <name>.OK before taking the delivery. Left out = nothing waits
+      wait: 4h                              # REQUIRED. How long to wait from arrival, then FAILED: <n>s|m|h|d, n > 0 (30m, 2h, 1d)
+      suffix: .done                         # optional. Default .OK. Starts with '.', at most 10 characters. default .OK. Starts with ".", at most 10 characters
+      # optional, not set here:
+      #   of: delivery (default) | control | data
+    # optional, not set here:
+    #   folder: where deliveries land (default inbound; not starting _)
+    #   grain: day | minute | month (default from the delivery schedule)
 
-raw_to_bronze:
-  bronze: {schema: ackdemo_bronze, table: ledger}
-  columns:
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze: {schema: ackdemo_bronze, table: ledger}  # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  columns:                                  # optional list. Each: name REQUIRED, type (default string), description, classification, pii
     - {name: entry_id, type: string}
     - {name: amount, type: "decimal(18,2)"}
 
-quarantine: {schema: ackdemo_quarantine}
+quarantine: {schema: ackdemo_quarantine}    # optional {schema, table, description}. Omitted: no quarantine unless rules exist
