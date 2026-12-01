@@ -318,7 +318,7 @@ unzipped and loaded like any other file, with no recon and no waiting.
 | `sum` | optional | Same form as `count`. Needs `sum_column` |
 | `sum_column` | with `sum` | A column declared under `raw_to_bronze.columns` |
 | `line` | `where: inline` | `first` or `last` |
-| `delimiter` | optional | Splits the control file or line. Default: the table's delimiter, else `,`; `text` and `fixed_width` split on spaces |
+| `delimiter` | optional | Splits the control file or line. Default: the table's delimiter, else `,`; `text` and `fixed_width` split on spaces. The table's `quote` and `escape` apply to that split |
 | `next_run` | optional, `proceed` | `hold`: after a failure take no other zip until it is fixed |
 
 Four ways to say it (each is a complete `zip` block):
@@ -456,7 +456,7 @@ Data comes through a foreign catalog (Lakehouse Federation), so there is no raw 
 | `table` | **required** | `<schema>.<table>` in the database | Always |
 | `mode` | optional, `snapshot` | `snapshot` `merge` | `snapshot` (`full_refresh`) mirrors the source and keeps a removed key, closed. `merge` (`scd1`) upserts on `primary_keys`. **`merge` requires `primary_keys`** |
 
-- Every file option (`format`, `delimiter`, `zip`, `schema_evolution`, `path_glob`, ...) is refused:
+- Every file option (`format`, `delimiter`, `quote`, `escape`, `escape_any`, `zip`, `schema_evolution`, `path_glob`, ...) is refused:
   `database source must not set file options`. A file spec with `catalog`, `table` or `mode` is
   refused the other way.
 - `columns`, `rules`, `on_fail`, quarantine and `cluster_by` work as for files. A `fail` rule

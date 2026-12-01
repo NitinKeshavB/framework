@@ -123,6 +123,9 @@ source:
   raw_path: gl/
   format: delimited
   delimiter: "|"
+  # quote: "'"                 # " | ' | none | double | single. Omit: the reader keeps its default
+  # escape: none               # one character, or none ("" or '' writes the quote twice)
+  # escape_any: false          # true: that character escapes the next character
   zip:
     glob: "ABS_*.zip"                       # the zips, in <volume>/<folder>/
     members: "ABS_BCAB_GRP_PRD_{token}.dat" # this table's files in a zip
@@ -164,6 +167,7 @@ Which combination to copy is in [zip_formats](../framework_examples/zip_formats/
 
 - **Acknowledgement files.** `zip.acknowledge` waits for `<zip name>.OK` beside the zip. `inbound.acknowledge` waits for `<data file name>.OK`. The companion is never inside the zip. `suffix` changes `.OK` and is matched in any case. While it is missing and less than `wait` (`30m`, `2h`, `1d`) has passed since the delivery arrived, each run writes a WARNING row `archive: waiting: ...` and leaves the delivery in place. After `wait`, the row is FAILED `archive: acknowledgement missing: ...` and the delivery moves to `_failed/<grain>/`. A delivery taken moves with its `.OK` and its row ends `acknowledged by ...`. A backfill does not wait. With no `acknowledge` nothing waits.
 - **Recon before the write.** A control count or sum is compared to the file before the file is renamed into the path the pipeline reads. A miss moves the delivery to `_failed/<grain>/`, writes nothing to bronze, and records FAILED on `load_ledger` and `ledger_detail` with both figures. A `string` sum column is cast to decimal for the check and is still stored as text. Zip, member, and control-file names match in any case.
+- **Quotes and escapes.** `quote` is `"`, `'`, `none`, `double`, or `single`. `escape` is one character, or `none` so a quote inside a field is written twice (`""` or `''`). `escape_any: true` makes that character escape the next character, not only a quote. Omit them and each reader keeps its default. On `csv` and `delimited` they change the load and the recon split. On `text` and `fixed_width` they split a control or inline line, and the bronze line stays as written. On `json`, `quote: "'"` allows single-quoted strings and `escape_any` allows a backslash before any character. `parquet`, `avro`, and `excel` refuse them. The same settings apply to a plain file, a zip member, and an inbound file, and to the control file.
 - **Plain files with the same checks.** `source.inbound` takes plain files (no zip) from the inbound folder: `glob` names the files, and `control` (`inline` or `none`) and `acknowledge` work as for a zip. A file is renamed into `<raw_path>/<grain>/<file name>`, not copied (copied only when an inline line is left out), and recorded like a zip, with its manifest at `_unpacked/<grain>/<file name>.json`. A file two inbound tables match is refused and left in place.
 - **`control.where`.** `file`: a control file in the zip, with a header. `inline`: the `first` or `last` line of the data file (csv, delimited, text, or fixed width), which is left out of the file written; `count` and `sum` are a field number from 1, or a header name. `none`: the rows loaded are the recon.
 - **`next_run`.** `proceed` takes the next zips as usual. `hold` takes no other zip for that table while a zip's latest row is FAILED. The others stay in the zip folder with `held: waiting for <zip>`, and the job fails until the failed zip is reloaded and reconciles.

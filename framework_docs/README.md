@@ -85,6 +85,9 @@ source:
   format: csv
   delimiter: ","
   header: true
+  # quote: "'"                 # " | ' | none | double | single. Omit: the reader keeps its default
+  # escape: none               # one character, or none ("" or '' writes the quote twice)
+  # escape_any: false          # true: that character escapes the next character
 
 raw_to_bronze:
   bronze: { schema: billing_bronze, table: invoices }
@@ -122,7 +125,7 @@ quarantine: { schema: billing_quarantine}
 
 `source.infer_schema` (`typed` or `strings`) is for a spec that declares no `columns` and reads `csv`, `delimited` or `json`. `typed` lets Auto Loader infer real types, `strings` keeps every column a string, and leaving it out behaves as `typed`. It belongs under `source`; under `raw_to_bronze` it is not read. It is refused when `columns` are declared. After the table's first load, the generated job's `infer_columns` task registers bronze's columns in the registry (marked `source = inferred`, for comments, tags and lineage only; they never change how files are read). It does one SELECT and stops once a table's columns are registered, and `registry_sync` keeps them on later deploys. A table with `schema_evolution: add_new_columns` gets an `infer_columns_refresh` task instead, which registers bronze's columns again after every run. To pick up columns by hand, run `framework_ingestion/src/infer_columns.py --catalog <catalog> --refresh <pipeline_id>`.
 
-`_failed` and `_backfilled` at the top of a volume are reserved for parked and backfilled files: `source.raw_path` cannot reach into them. `raw_to_bronze.bronze.cluster_by` takes up to four columns; without it bronze uses automatic liquid clustering. Formats are `csv`, `delimited`, `text`, `json`, `parquet`, `avro`, `excel`. `fixed_width` and `yaml` are not supported from a raw volume yet. CSV and delimited files require `delimiter`. `quote` is `"`, `'`, or `none` (also `double` or `single`); omit it and the reader keeps its default. `escape` is one character, or `none` to write a quote twice. `escape_any: true` makes that character escape the next character, on `csv`, `delimited`, `text`, `fixed_width`, and `json`. `text` and `fixed_width` still land the line as written; the quote and escape apply when a control or inline recon line is split, and to the load of `csv` and `delimited`. An Excel address may quote the sheet name, as in `'Sheet1'!A1`.
+`_failed` and `_backfilled` at the top of a volume are reserved for parked and backfilled files: `source.raw_path` cannot reach into them. `raw_to_bronze.bronze.cluster_by` takes up to four columns; without it bronze uses automatic liquid clustering. Formats are `csv`, `delimited`, `text`, `fixed_width`, `json`, `parquet`, `avro`, `excel`. `yaml` is not supported from a raw volume yet. CSV and delimited files require `delimiter`. `quote` is `"`, `'`, or `none` (also `double` or `single`); omit it and the reader keeps its default. `escape` is one character, or `none` to write a quote twice. `escape_any: true` makes that character escape the next character, on `csv`, `delimited`, `text`, `fixed_width`, and `json`. `text` and `fixed_width` still land the line as written; the quote and escape apply when a control or inline recon line is split, and to the load of `csv` and `delimited`. An Excel address may quote the sheet name, as in `'Sheet1'!A1`.
 
 ## Table spec: a database table
 

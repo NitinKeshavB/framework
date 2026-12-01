@@ -80,6 +80,9 @@ source:                                 source:
   raw_path: invoices/                     table: dbo.customers
   format: csv                             mode: merge
   delimiter: ","
+  # quote: "'"        # " | ' | none | double | single. Omit: the reader keeps its default
+  # escape: none      # one character, or none ("" or '' writes the quote twice)
+  # escape_any: false # true: that character escapes the next character
 ```
 
 **Precedence (highest wins):** table entry → `extends` profile → `source.yaml` / folder → framework default. Use `extends: profiles/...` and a `tables:` list to share format, classification, and notify across many tables in one file — see `profiles/README.md`.

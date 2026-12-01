@@ -48,7 +48,8 @@ the columns, and the globs. Keep the example's comments: they list each option a
 ## 3. Mandatory checks before saying it is done
 
 - `format` is set. `csv`/`delimited` have `delimiter`. `fixed_width` has `fixed_columns`. `excel`
-  has `header_rows` (0 or 1) and `data_address`.
+  has `header_rows` (0 or 1) and `data_address`. `quote`, `escape`, and `escape_any` are optional;
+  leave them out and the reader keeps its default. `parquet`, `avro`, and `excel` refuse them.
 - `on_fail` appears only with `rules`, and in one place (the table or each rule), never both.
 - `add_new_columns` is not used with `fixed_width` or `text`.
 - File-name patterns are globs (`*`, `?`, `{token}` once), not regex. Rule patterns are Java regex
