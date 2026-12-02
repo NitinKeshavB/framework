@@ -18,7 +18,13 @@ from typing import Any
 
 from lakeflow_framework.config import PipelineConfig, validate_configs
 from lakeflow_framework.load import get_strategy
-from lakeflow_framework.pipeline import _table_options, assemble, file_columns, is_file_load
+from lakeflow_framework.pipeline import (
+    _table_options,
+    assemble,
+    file_columns,
+    is_file_load,
+    recon_sum_column,
+)
 from lakeflow_framework.quality import blocking_rules, compile_rules
 
 INTERNAL = "_dq_failed_rules, _dq_result"
@@ -194,6 +200,7 @@ recorder = UpdateRecorder(
             path_glob={(config.path_glob or "")!r},
             source_kind={config.source_kind!r},
             run_as={config.run_as!r},
+            sum_column={(recon_sum_column(config) or "")!r},
         )
     ],
     batch_id=BATCH_ID,

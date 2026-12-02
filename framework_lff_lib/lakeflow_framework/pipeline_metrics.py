@@ -84,6 +84,7 @@ class Dataflow:
     path_glob: str = ""  # which files in ``path`` count
     source_kind: str = ""  # sftp_files / sharepoint_files / database / …
     run_as: str = ""  # configured service principal, empty when default
+    sum_column: str = ""  # the control's sum column, when the table has a sum to check
 
 
 @dataclass
@@ -298,6 +299,7 @@ class UpdateRecorder:
             "_path_glob": flow.path_glob,
             "_append": flow.append,
             "_quarantine_table": flow.quarantine or None,
+            "_sum_column": flow.sum_column,
             # The read itself did not finish: what this run did not count, it did not see.
             "_read_failed": bool(failed)
             and (staged is None or staged.status in {"FAILED", "CANCELED", "STOPPED"}),
@@ -753,14 +755,29 @@ def read_files_sql(row: dict[str, Any], rescued: bool = False) -> str | None:
         if rescued
         else nothing
     )
+    column = row.get("_sum_column") or ""
+    zero = "CAST(0 AS DECIMAL(38,9))"
+    if column:
+        value = f"try_cast(`{column}` AS DECIMAL(38,9))"
+        bad = (
+            f"CASE WHEN `{column}` IS NOT NULL AND trim(CAST(`{column}` AS STRING)) <> '' "
+            f"AND {value} IS NULL THEN 1 ELSE 0 END"
+        )
+        loaded_sum, kept_sum = f"coalesce({value}, {zero})", zero
+        quarantined_sum = f"coalesce({value}, {zero})"
+    else:
+        value, bad = zero, "0"
+        loaded_sum = kept_sum = quarantined_sum = zero
     parts = [
         f"SELECT {SRC_FILE_PATH}, {SRC_FILE_NAME}, 1 AS loaded, 0 AS quarantined, "
-        f"{none} AS failed, {flag} AS warned, {keys} AS rescued_keys FROM {target} {scope}"
+        f"{none} AS failed, {flag} AS warned, {keys} AS rescued_keys, "
+        f"{loaded_sum} AS amount_loaded, {kept_sum} AS amount_quarantined, {bad} AS unparsable "
+        f"FROM {target} {scope}"
     ]
     if row.get("_quarantine_table"):
         parts.append(
-            f"SELECT {SRC_FILE_PATH}, {SRC_FILE_NAME}, 0, 1, failed_rules, 0, {nothing} "
-            f"FROM {row['_quarantine_table']} {scope}"
+            f"SELECT {SRC_FILE_PATH}, {SRC_FILE_NAME}, 0, 1, failed_rules, 0, {nothing}, "
+            f"{zero}, {quarantined_sum}, {bad} FROM {row['_quarantine_table']} {scope}"
         )
     fail_rules = ", ".join(sql_string(name) for name in row.get("_fail_rules") or ())
     blockers = (
@@ -772,6 +789,8 @@ def read_files_sql(row: dict[str, Any], rescued: bool = False) -> str | None:
     return (
         f"SELECT {SRC_FILE_PATH}, {SRC_FILE_NAME}, sum(loaded) AS rows_loaded, "
         f"sum(quarantined) AS rows_quarantined, sum(warned) AS rows_warned, "
+        "sum(amount_loaded) AS sum_loaded, sum(amount_quarantined) AS sum_quarantined, "
+        "sum(unparsable) AS sum_unparsable, "
         "array_join(array_sort(array_distinct(flatten(collect_list(rescued_keys)))), ', ') "
         "AS rescued_keys, "
         f"{blockers} AS blocking_rules, "
@@ -877,6 +896,10 @@ def read_files(spark: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
                 "blocking_rules": blocking,
                 "rows_warned": warned,
                 "rescued_keys": data.get("rescued_keys") or "",
+                "sum_loaded": data.get("sum_loaded"),
+                "sum_quarantined": data.get("sum_quarantined"),
+                "sum_dropped": None,  # kept nowhere, and with no per-file dataset nothing is dropped
+                "sum_unparsable": int(data.get("sum_unparsable") or 0),
             }
         )
     return files

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -107,11 +105,14 @@ def test_a_file_that_is_gone_or_already_parked_is_not_an_error(volume: Path) -> 
     assert move_failed(str(volume), str(parked)) is None
 
 
-def test_a_second_file_with_the_same_name_does_not_overwrite_the_first(volume: Path) -> None:
+def test_a_second_file_with_the_same_name_replaces_the_first_and_keeps_its_name(
+    volume: Path,
+) -> None:
     first = move_failed(str(volume), str(make(volume, "bad.csv", "first")))
     second = move_failed(str(volume), str(make(volume, "bad.csv", "second")))
-    assert first.read_text() == "first" and second.read_text() == "second"
-    assert second != first and second.name.startswith("bad.csv.")
+    # no file is renamed: the newer one takes the place of the older one under the same name
+    assert second == first and second.name == "bad.csv" and second.read_text() == "second"
+    assert sorted(p.name for p in first.parent.iterdir()) == ["bad.csv"]
 
 
 def test_restore_moves_a_parked_file_back_for_a_backfill(volume: Path) -> None:
@@ -122,15 +123,12 @@ def test_restore_moves_a_parked_file_back_for_a_backfill(volume: Path) -> None:
     assert restore_failed(str(volume / "invoices"), [str(bad)]) == []  # already back
 
 
-def test_restore_takes_the_newest_when_a_name_was_parked_twice(volume: Path) -> None:
+def test_restore_gives_back_the_file_parked_last_under_its_name(volume: Path) -> None:
     move_failed(str(volume), str(make(volume, "bad.csv", "first")))
-    newer = move_failed(str(volume), str(make(volume, "bad.csv", "second")))
-    os.utime(newer, (time.time() + 60, time.time() + 60))
+    move_failed(str(volume), str(make(volume, "bad.csv", "second")))
     original = volume / "bad.csv"
     restore_failed(str(volume), [str(original)])
-    # the newest copy is the one reloaded, the older one stays parked
-    assert original.read_text() == "second" and not newer.exists()
-    assert (volume / "_failed" / "bad.csv").read_text() == "first"
+    assert original.read_text() == "second" and not (volume / "_failed" / "bad.csv").exists()
 
 
 def test_the_ledger_query_names_only_files_a_fail_rule_blocked() -> None:

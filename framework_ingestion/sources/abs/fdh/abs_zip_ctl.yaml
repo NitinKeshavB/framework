@@ -53,7 +53,7 @@ source:                                     # REQUIRED. The files: format and it
   format: delimited                         # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   delimiter: "|"                            # REQUIRED for csv and delimited. At most 3 characters, no quote
   header: true                              # optional. true (default) | false
-  schema_evolution: add_new_columns
+  schema_evolution: fail
 
   # optional, not set here:
   #   volume: a volume of the raw schema
@@ -182,8 +182,9 @@ raw_to_bronze:                              # REQUIRED section: bronze, columns,
     - {name: FS_BSCHL, type: string, description: "Posting key shown as a debit or credit flag: D or C."}
     - {name: FS_VBUND2, type: string, description: "Trading partner 2. Never populated in the sample file."}
     - {name: FS_SEGMENT, type: string, description: "Segment. Never populated in the sample file."}
-    - {name: COL_1, type: string, description: "Segment. Never populated in the sample file."}
-    - {name: COL2, type: string, description: "Segment. Never populated in the sample file."}
+    - {name: col_1, type: string, description: "Test column the sender put first in the file. Its name is lower case in the file header, so it is declared in lower case: a name that differs only by case is rescued, not read."}
+    - {name: col2, type: string, description: "Test column the sender put first in the file, lower case in the file header (see col_1)."}
+    - {name: col3, type: string, description: "Test column the sender put first in the file, lower case in the file header (see col_1)."}
 
   rules:
     - { name: HEADQUARTERS, expression: "HEADQUARTERS IS NOT NULL AND length(trim(HEADQUARTERS)) > 0" }

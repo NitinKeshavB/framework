@@ -383,6 +383,7 @@ def _install_recorder(
                 path_glob=(config.path_glob or "") if is_file_load(config) else "",
                 source_kind=config.source_kind,
                 run_as=config.run_as,
+                sum_column=recon_sum_column(config) or "",
             )
         )
     recorder = UpdateRecorder(

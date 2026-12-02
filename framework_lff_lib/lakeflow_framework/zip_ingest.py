@@ -236,10 +236,10 @@ def inbound_folder(config: PipelineConfig) -> Path:
 
 
 def _aside(config: PipelineConfig, folder: str, grain: str, name: str) -> Path:
-    target = volume_root(config.path) / folder / grain / name
-    if target.exists():
-        target = target.with_name(f"{name}.{datetime.now(UTC):%Y%m%dT%H%M%S%f}")
-    return target
+    """Where a delivery's file goes in ``<volume>/<folder>/<grain>/``: always under its own name. A
+    file already there under that name is replaced by ``_move`` (or is the file itself)."""
+
+    return volume_root(config.path) / folder / grain / name
 
 
 def _member_target(config: PipelineConfig, grain: str, member: str) -> Path:
@@ -1717,7 +1717,14 @@ def _write_json(path: Path, document: dict[str, Any]) -> None:
 
 
 def _move(source: Path, target: Path) -> None:
+    """Move a file under the name it has. A file already at the target is replaced, and a file that is
+    already there stays where it is: nothing is renamed."""
+
+    if source == target:
+        return
     target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        target.unlink()
     shutil.move(str(source), str(target))
     log.info("moved %s to %s", source, target)
 
@@ -2295,6 +2302,64 @@ def _sums(
     return totals
 
 
+def _sum_parts(
+    spark: Any, config: PipelineConfig, paths: list[str], since: datetime
+) -> dict[str, dict[str, Any]]:
+    """What each file's rows add up to in the control's sum column, by where they are: loaded (bronze)
+    and quarantined. Dropped rows are kept nowhere, so a file with some shows less here than it held.
+    Also how many values were not numbers. Empty when nothing can be added up."""
+
+    from lakeflow_framework.config import INGEST_TIMESTAMP
+
+    column = config.zip.control.sum_column
+    tables = [("loaded", config.table_name("bronze"))]
+    if config.has_quarantine:
+        tables.append(("quarantined", config.table_name("quarantine")))
+    bound = since.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    value = f"try_cast(`{column}` AS DECIMAL(38,9))"
+    bad = f"count_if(`{column}` IS NOT NULL AND trim(CAST(`{column}` AS STRING)) <> '' AND {value} IS NULL)"
+    found: dict[str, dict[str, Any]] = {}
+    for kind, table in tables:
+        for chunk in _chunks(_both_forms(paths)):
+            listed = ", ".join(sql_string(p) for p in chunk)
+            for row in _rows(
+                spark.sql(
+                    f"SELECT {SRC_FILE_PATH} AS path, sum({value}) AS amount, {bad} AS unparsed "
+                    f"FROM {table} WHERE {SRC_FILE_PATH} IN ({listed}) "
+                    f"AND {INGEST_TIMESTAMP} >= TIMESTAMP '{bound}+00:00' GROUP BY {SRC_FILE_PATH}"
+                )
+            ):
+                entry = found.setdefault(
+                    plain_path(str(row["path"])),
+                    {
+                        "loaded": Decimal(0),
+                        "quarantined": Decimal(0),
+                        "dropped": Decimal(0),
+                        "unparsable": 0,
+                    },
+                )
+                entry[kind] += Decimal(str(row["amount"] or 0))
+                entry["unparsable"] += int(row["unparsed"] or 0)
+    return found
+
+
+def complete_breakdown(spark: Any, catalog: str, rows: list[dict[str, Any]]) -> None:
+    """Fill ``sum_breakdown`` on rows already written for the same update. Nothing else of a row
+    changes, and a file with no row is not given one."""
+
+    if not rows:
+        return
+    meta = f"{require_catalog(catalog)}.framework_meta"
+    spark.createDataFrame(_records(rows), detail_schema()).createOrReplaceTempView(_STAGE)
+    spark.sql(
+        f"MERGE INTO {meta}.ledger_detail AS t USING {_STAGE} AS s "
+        "ON t.dataflow = s.dataflow AND t.update_id = s.update_id "
+        "AND regexp_replace(t.src_file_path, '^dbfs:', '') "
+        "= regexp_replace(s.src_file_path, '^dbfs:', '') "
+        "WHEN MATCHED THEN UPDATE SET sum_breakdown = s.sum_breakdown"
+    )
+
+
 def _stored_counts(
     spark: Any, config: PipelineConfig, paths: list[str], since: datetime
 ) -> dict[str, int]:
@@ -2412,14 +2477,16 @@ def reconcile(
     # A row written before it was recorded is added up from the tables instead.
     totals: dict[str, Decimal] = {}
     parts_of: dict[str, str] = {}
+    parts_found: dict[str, dict[str, Any]] = {}  # what the tables say, where the load recorded none
     if config.zip.control.sum is not None and loaded:
         for path, row in loaded.items():
             total, parts = _row_total(row)
-            if total is not None:
+            if total:  # a recorded zero may be "not recorded" (an older pipeline): the tables say
                 totals[path], parts_of[path] = total, parts
         older = [p for p in paths if p in loaded and p not in totals]
         if older:
             totals.update(_sums(spark, config, older, since))
+            parts_found = _sum_parts(spark, config, older, since)
     stored = _stored_counts(spark, config, paths, since) if loaded else {}
     rows: list[dict[str, Any]] = []
     problems: dict[str, str] = {}
@@ -2432,7 +2499,9 @@ def reconcile(
         # a file the pipeline blocked fails for the rule that blocked it, not for the figures
         if row is not None and row.get("status") == "FAILED":
             problem = str(row.get("error_message") or "failed in the pipeline")
-        unparsable = int((_breakdown(row) or {}).get("unparsable") or 0)
+        unparsable = int(
+            (parts_found.get(member.path) or _breakdown(row) or {}).get("unparsable") or 0
+        )
         if not problem and member.recon_sum is not None and unparsable:
             problem = (
                 f"recon sum: {unparsable} value(s) in {config.zip.control.sum_column} of "
@@ -2470,6 +2539,11 @@ def reconcile(
         rows.append(
             {
                 **{c: row.get(c) for c in row},
+                **(
+                    {"sum_breakdown": parts_found[member.path]}
+                    if member.path in parts_found
+                    else {}
+                ),
                 "recorded_at": now,
                 "src_object": archive,  # the zip it came from
                 "status": "FAILED" if problem else row.get("status"),
@@ -2538,6 +2612,18 @@ def reconcile(
         "recon_where": config.zip.control.where,
         "recon_source": config.zip.control.file,
     }
+    # a file that reconciled has its breakdown filled where the load recorded none; one that failed is
+    # written in full by the caller
+    complete_breakdown(
+        spark,
+        catalog,
+        [
+            r
+            for r in rows
+            if r.get("status") != "FAILED"
+            and plain_path(str(r.get("src_file_path"))) in parts_found
+        ],
+    )
     return rows, summary
 
 

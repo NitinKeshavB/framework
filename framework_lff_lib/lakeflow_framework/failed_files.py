@@ -20,7 +20,6 @@ from __future__ import annotations
 import logging
 import re
 import shutil
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -116,7 +115,7 @@ def _move(root: str, path: str, folder: str) -> Path | None:
     """Move one file into ``folder``. Returns where it went, or None when there was
     nothing to do: the path is outside the root, already moved, or no longer there.
 
-    A file already parked under the same name is kept: the new one gets a timestamp suffix.
+    A file keeps its name. One already parked under the same name is replaced by the newer one.
     """
 
     target = parked_path(root, path, folder)
@@ -125,7 +124,7 @@ def _move(root: str, path: str, folder: str) -> Path | None:
         return None
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
-        target = target.with_name(f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%S}")
+        target.unlink()
     shutil.move(str(source), str(target))
     log.info("moved %s to %s", source, target)
     return target

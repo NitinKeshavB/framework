@@ -2785,3 +2785,49 @@ def test_a_file_with_nothing_to_add_up_has_zeros_in_the_breakdown():
     assert breakdown_tuple(None) == (zero, zero, zero, 0)
     assert detail_value("sum_breakdown", None) == (zero, zero, zero, 0)
     assert breakdown_tuple({"dropped": "5.5"}) == (zero, zero, D("5.500000000"), 0)
+
+
+def test_a_table_with_no_per_file_dataset_still_adds_up_its_sums_from_bronze_and_quarantine():
+    from lakeflow_framework.pipeline_metrics import read_files_sql
+
+    row = {
+        "_file_load": True,
+        "batch_id": "b1",
+        "target_table": "c.s.bronze",
+        "_quarantine_table": "c.s.qrntn",
+        "_sum_column": "TWBTRG",
+    }
+
+    sql = read_files_sql(row)
+
+    for name in ("sum_loaded", "sum_quarantined", "sum_unparsable"):
+        assert f"AS {name}" in sql
+    assert sql.count("try_cast(`TWBTRG` AS DECIMAL(38,9))") >= 3
+    assert "try_cast" not in read_files_sql({**row, "_sum_column": ""})
+
+
+def test_a_recorded_zero_breakdown_is_checked_against_the_tables_instead(tmp_path, volume):
+    """An older pipeline records no sums, so zeros are not a figure to compare: the tables are."""
+
+    config, archive, manifest = _extracted(tmp_path, volume)
+    first, second = (m["path"] for m in manifest["tables"][config.pipeline_id])
+    spark = _Spark(
+        [("sum(value)", [{"path": first, "total": "30.50"}, {"path": second, "total": "30.50"}])]
+    )
+
+    rows, summary = zip_ingest.reconcile(
+        spark,
+        "framework_dev",
+        config,
+        archive,
+        manifest,
+        update_id="zip-42",
+        since=NOW,
+        now=NOW,
+        loaded_rows=lambda wanted: {
+            first: _with_sums(first, "0", "0", "0"),
+            second: _with_sums(second, "0", "0", "0"),
+        },
+    )
+
+    assert summary["status"] == "PROCESSED"

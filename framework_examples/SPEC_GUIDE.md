@@ -379,6 +379,8 @@ them where the zip is:
 | Failed (unpack, a blocked or drifted data file, or a recon that did not reconcile) | `_failed/<grain>/`. The data files that failed go to `_failed/<raw_path>/<grain>/` and are out of the raw path, so a later run cannot load them |
 | Reprocessed by a backfill, and fine | back in `_archive/<grain>/`, with the same companions |
 
+**A file is never renamed when it is moved** (to `_archive`, `_failed` or `_backfilled`). If a file of the same name is already there, the newer one replaces it; a file already in its place stays put.
+
 **Whatever happens to a delivery, its files go the same way, and the inbound folder is left ready.**
 A zip taken, failed, refused as already processed, or expired waiting for its `.ok`: the zip, its
 `.ok` files and (in `_failed`) copies of its control files all move together, so nothing of it is left
