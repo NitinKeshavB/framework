@@ -8,9 +8,9 @@ Unpack, for each zip in ``<volume>/<zip.folder>/`` that a table's ``zip.glob`` m
 - A corrupt, truncated, or encrypted zip, or one holding another zip, fails. So does a declared
   control file that is missing, or one that cannot be tied to its data file. Nothing from that zip
   is written, and it moves to ``<volume>/_failed/<grain>/``.
-- Otherwise every data member is written to ``<raw_path>/<grain>/<zip>__<member>``: to a hidden
+- Otherwise every data member is written to ``<raw_path>/<grain>/<member>``: to a hidden
   name first, renamed once complete, so the pipeline never sees half a file. An inline recon line is
-  left out of the file. The zip moves to ``<volume>/_unpacked/<grain>/`` with a manifest
+  left out of the file. The zip moves to ``<volume>/_archive/<grain>/`` with a manifest
   (``<zip>.json``) holding each file's recon.
 - A zip extracted before (by name, from the ledger) is not extracted again: it moves to
   ``_failed/<grain>/`` as ``already processed``. A failed zip whose files loaded is reloaded with
@@ -28,8 +28,8 @@ the same way, moved into ``<raw_path>/<grain>/`` under its own name, and account
 With ``acknowledge``, a delivery is taken only once its own acknowledgement file is beside it:
 ``<zip name>.OK`` for a zip, or ``<data file name>.OK`` for a plain file (``.OK`` unless ``suffix``
 is set; any case). It is never inside the zip and never named after a control file. Until ``wait``
-has passed since the delivery arrived, each run records it ``waiting`` (a WARNING row) and leaves
-it; after that it fails like a corrupt zip. Without ``acknowledge`` nothing is looked for. A
+has passed since the delivery arrived, each run records it ``waiting`` (a FAILED row, since the delivery is not complete) and leaves
+it; after that it fails every run, and stays in place, until the file arrives. Without ``acknowledge`` nothing is looked for. A
 backfill does not wait.
 
 A control count or sum is checked before the file is renamed into the raw path. A miss leaves
@@ -49,6 +49,7 @@ starts with ``zip-``; the hook's rows are not touched.
 from __future__ import annotations
 
 import csv
+import dataclasses
 import fnmatch
 import json
 import logging
@@ -60,23 +61,28 @@ import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from lakeflow_framework.config import (
+    ARCHIVE_FOLDER,
     FAILED_FOLDER,
     GRAIN_FORMAT,
-    MEMBER_SEPARATOR,
+    LEGACY_ARCHIVE_FOLDER,
     SRC_FILE_PATH,
     TOKEN,
-    UNPACKED_FOLDER,
     Acknowledge,
     Control,
     PipelineConfig,
     reader_quote_escape,
 )
 from lakeflow_framework.failed_files import plain_path, volume_root
+from lakeflow_framework.pipeline_metrics import (
+    _DETAIL_SUMS,
+    detail_value,
+    effective_run_as,
+)
 from lakeflow_framework.sqlnames import require_catalog, sql_string
 from lakeflow_framework.sqlnames import spark_rows as _rows
 
@@ -88,6 +94,7 @@ HELD = ARCHIVE + "held: "
 ALREADY = ARCHIVE + "already processed: "
 WAITING = ARCHIVE + "waiting: "
 ACK_MISSING = ARCHIVE + "acknowledgement missing: "
+UNMATCHED = ARCHIVE + "not matched: "
 EXTRACTED = ARCHIVE + "extracted "
 NOT_LOADED = "not loaded: "
 RECON_COLUMNS = (
@@ -105,6 +112,11 @@ _RECON_TYPES = {
     "recon_actual_sum": "DECIMAL(38,9)",
 }
 _SUM_SCALE = Decimal("0.000000001")
+# A sum is checked to this many decimal places: the control's and the file's are both rounded to it.
+SUM_PLACES = 5
+_SUM_PLACE = Decimal(1).scaleb(-SUM_PLACES)
+# room for any sum a control can hold, so rounding never overflows the default 28 digits
+_SUM_COMPARE = Context(prec=80, rounding=ROUND_HALF_UP)
 _CHUNK = 1 << 20
 _IN_LIST = 500
 # The hook writes a file's row as its update ends, which can be a little after the job task sees
@@ -132,6 +144,7 @@ class _Refused(Exception):
         recon_sum: str | None = None,
         actual_count: int | None = None,
         actual_sum: str | None = None,
+        member: str | None = None,
     ):
         super().__init__(message)
         self.where = where
@@ -140,6 +153,8 @@ class _Refused(Exception):
         self.recon_sum = recon_sum
         self.actual_count = actual_count
         self.actual_sum = actual_sum
+        self.member = member  # the file that did not pass, when one file is to blame
+        self.members: list[Member] | None = None  # every file the delivery was to place
 
 
 @dataclass
@@ -153,6 +168,12 @@ class Member:
     recon_count: int | None = None
     recon_sum: str | None = None
     recon_line: str | None = None
+    # What the file itself held when it was checked against its control, before it was placed for the
+    # pipeline: its row count and the sum of the control's sum column.
+    verified_count: int | None = None
+    verified_sum: str | None = None
+    # Why this file was not placed, for a delivery that was refused. Written to its own ledger row.
+    problem: str | None = None
 
 
 @dataclass
@@ -221,10 +242,32 @@ def _aside(config: PipelineConfig, folder: str, grain: str, name: str) -> Path:
     return target
 
 
-def _member_target(config: PipelineConfig, grain: str, zip_name: str, member: str) -> Path:
-    if not config.zip.packed:
-        return Path(config.path.rstrip("/")) / grain / member
-    return Path(config.path.rstrip("/")) / grain / f"{zip_name}{MEMBER_SEPARATOR}{member}"
+def _member_target(config: PipelineConfig, grain: str, member: str) -> Path:
+    """Where a file goes: ``<raw_path>/<grain>/<its own name>``. A file taken from a zip keeps the
+    name it has in the zip; the ledger and the zip's manifest say which zip it came from."""
+
+    return Path(config.path.rstrip("/")) / grain / member
+
+
+def _taken_already(config: PipelineConfig, target: Path) -> str:
+    """Why a file is refused when its path is already there: it was never overwritten."""
+
+    message = f"already processed: {target}"
+    if config.zip.packed:
+        message += (
+            ". Files keep the name they have in the zip, so a second delivery with a file of the "
+            "same name cannot go into the same date folder; the earlier file was left as it was"
+        )
+    return message
+
+
+def _listed(names: list[str], limit: int = 6) -> str:
+    """Names for a message: the first few, and how many more."""
+
+    if not names:
+        return "no files"
+    shown = ", ".join(names[:limit])
+    return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")
 
 
 def _is_ack(name: str, tables: Iterable[PipelineConfig]) -> bool:
@@ -242,6 +285,16 @@ class Inbound:
 
     deliveries: dict[Path, list[PipelineConfig]] = field(default_factory=dict)
     names: dict[Path, dict[str, str]] = field(default_factory=dict)
+    # Files no table's glob takes (and that are not an acknowledgement or still being uploaded),
+    # with the tables that read the folder: nothing would ever say why they are not loaded.
+    unmatched: list[tuple[Path, list[PipelineConfig]]] = field(default_factory=list)
+    # Folders two levels below the inbound folder that hold files. Deliveries are read from the
+    # inbound folder and from the folders directly inside it (a date folder, say), and nothing
+    # deeper, so what is further down would otherwise be missed in silence.
+    folders: list[tuple[Path, list[str], list[PipelineConfig]]] = field(default_factory=list)
+    # Acknowledgement files with no delivery in their folder: left from a delivery that has gone, or
+    # sent for one that has not come. Either way one would release a delivery it was not sent for.
+    orphans: list[tuple[Path, list[PipelineConfig]]] = field(default_factory=list)
 
     def has(self, folder: Path, name: str) -> bool:
         return name.upper() in self.names.get(folder, {})
@@ -250,9 +303,49 @@ class Inbound:
         return folder / self.names[folder][name.upper()]
 
 
+def _scan_folder(
+    found: Inbound, folder: Path, tables: list[PipelineConfig], *, depth: int = 0
+) -> None:
+    """One folder of deliveries: the inbound folder itself (depth 0) or a folder directly inside
+    it (depth 1, such as ``inbound/20261101/``). An acknowledgement is looked for beside its
+    delivery, so each folder keeps its own listing."""
+
+    names: dict[str, str] = {}
+    acks: list[Path] = []
+    for entry in sorted(os.scandir(folder), key=lambda item: item.name):
+        if entry.name.startswith((".", "_")):
+            continue
+        if entry.is_dir():
+            if depth == 0:
+                _scan_folder(found, Path(entry.path), tables, depth=1)
+            else:
+                held = sorted(
+                    e.name
+                    for e in os.scandir(entry.path)
+                    if e.is_file() and not e.name.startswith((".", "_"))
+                )
+                if held:
+                    found.folders.append((Path(entry.path), held, tables))
+            continue
+        if not entry.is_file():
+            continue
+        names[entry.name.upper()] = entry.name
+        if _is_ack(entry.name, tables):
+            acks.append(Path(entry.path))
+            continue
+        matched = [c for c in tables if _match(entry.name, c.zip.glob)]
+        if matched:
+            found.deliveries[Path(entry.path)] = matched
+        else:
+            found.unmatched.append((Path(entry.path), tables))
+    found.names[folder] = names
+    if acks and not any(delivery.parent == folder for delivery in found.deliveries):
+        found.orphans.extend((ack, tables) for ack in acks)
+
+
 def scan_inbound(configs: list[PipelineConfig]) -> Inbound:
-    """List each inbound folder once. A hidden name (``.`` or ``_``) is still being uploaded, and an
-    acknowledgement file is never a delivery."""
+    """List each inbound folder, and the folders directly inside it, once. A hidden name (``.`` or
+    ``_``) is still being uploaded, and an acknowledgement file is never a delivery."""
 
     found = Inbound()
     folders: dict[Path, list[PipelineConfig]] = {}
@@ -260,19 +353,8 @@ def scan_inbound(configs: list[PipelineConfig]) -> Inbound:
         if config.zip is not None:
             folders.setdefault(inbound_folder(config), []).append(config)
     for folder, tables in folders.items():
-        if not folder.is_dir():
-            continue
-        names: dict[str, str] = {}
-        for entry in sorted(os.scandir(folder), key=lambda item: item.name):
-            if not entry.is_file() or entry.name.startswith((".", "_")):
-                continue
-            names[entry.name.upper()] = entry.name
-            if _is_ack(entry.name, tables):
-                continue
-            matched = [c for c in tables if _match(entry.name, c.zip.glob)]
-            if matched:
-                found.deliveries[Path(entry.path)] = matched
-        found.names[folder] = names
+        if folder.is_dir():
+            _scan_folder(found, folder, tables)
     return found
 
 
@@ -598,11 +680,23 @@ def _plan(
                 raise _Refused(f"two control files named {name}")
             controls[name] = archive.read(info)
         elif _token(config.zip.members, name) is not None:
+            if name.startswith((".", "_")) or name in ("", ".", ".."):
+                # a file keeps its name, and the pipeline skips names that start with . or _
+                raise _Refused(
+                    f"{name}: a file name starting with . or _ is skipped when the pipeline reads "
+                    "the folder, so it would never load; rename it in the zip"
+                )
             if name in data:
                 raise _Refused(f"two files named {name}")
             data[name] = info
     if not data:
-        raise _Refused(f"no file matches {config.zip.members}")
+        held = sorted(
+            info.filename.rsplit("/", 1)[-1] for info in archive.infolist() if not info.is_dir()
+        )
+        raise _Refused(
+            f"no file matches {config.zip.members} (matched in any case); the zip holds "
+            f"{_listed(held)}"
+        )
     return [data[name] for name in sorted(data)], controls
 
 
@@ -786,17 +880,29 @@ def _figures(
     return 0, None
 
 
+def _sum_disagreement(recon_sum: str, total: Decimal | None, parts: str = "") -> str:
+    """Why a file's sum is not the control's, or empty when they agree to ``SUM_PLACES`` decimal
+    places. Both sides are rounded to the same places, whatever the control wrote: a control of
+    ``30`` is not a file that sums to ``30.4``."""
+
+    expected = _SUM_COMPARE.quantize(Decimal(recon_sum), _SUM_PLACE)
+    actual = _SUM_COMPARE.quantize(total or Decimal(0), _SUM_PLACE)
+    if actual != expected:
+        shown = f"; the rows added up as {parts}" if parts else ""
+        return (
+            f"recon sum: control {expected:f}, file {actual:f} "
+            f"(compared to {SUM_PLACES} decimal places){shown}"
+        )
+    return ""
+
+
 def _disagree(member: Member, count: int, total: Decimal | None) -> str:
     """Why this file's own rows do not match its control, or empty when they do."""
 
     if member.recon_count is not None and member.recon_count != count:
         return f"recon count: control {member.recon_count}, file {count}"
     if member.recon_sum is not None:
-        expected = Decimal(member.recon_sum)
-        scale = Decimal(1).scaleb(expected.as_tuple().exponent)
-        actual = (total or Decimal(0)).quantize(scale)
-        if actual != expected:
-            return f"recon sum: control {expected}, file {actual}"
+        return _sum_disagreement(member.recon_sum, total)
     return ""
 
 
@@ -814,17 +920,34 @@ def _require_match(
     problem = _disagree(member, count, total)
     if problem:
         raise _Refused(
-            problem,
+            f"{problem} in {member.member} (control {member.recon_source})",
             source=member.recon_source,
             recon_count=member.recon_count,
             recon_sum=member.recon_sum,
             actual_count=count,
             actual_sum=str(total) if total is not None else None,
+            member=member.member,
         )
+    # it agrees: keep what was found, so the manifest and the ledger can show the check was made
+    member.verified_count = count
+    member.verified_sum = str(total) if total is not None else None
 
 
 def _commit(partial: Path, target: Path) -> None:
     os.replace(partial, target)
+
+
+def _control_names(config: PipelineConfig, path: Path) -> list[str]:
+    """The control files inside the zip, by name. The zip is only listed; nothing is read or written.
+
+    A zip that cannot be opened raises ``_Refused``, and its extract then fails it with the reason.
+    """
+
+    with _open(path) as archive:
+        names = [
+            info.filename.rsplit("/", 1)[-1] for info in archive.infolist() if not info.is_dir()
+        ]
+    return sorted({n for n in names if _token(config.zip.control.file, n) is not None})
 
 
 class _ZipKind:
@@ -832,10 +955,14 @@ class _ZipKind:
 
     @staticmethod
     def acknowledged(config: PipelineConfig, path: Path) -> list[str]:
-        """The zip's own name: the companion is ``<zip name><suffix>``, beside the zip."""
+        """What the companion is named after: the zip (``<zip name><suffix>``), or with
+        ``of: control`` each control file in it (``X.ctl`` -> ``X.ctl.OK``). It is beside the zip."""
 
-        if config.zip.acknowledge is None:
+        ack = config.zip.acknowledge
+        if ack is None:
             return []
+        if ack.of == "control":
+            return _control_names(config, path)
         return [_original_name(path.name)]
 
     @staticmethod
@@ -863,9 +990,9 @@ class _FileKind:
     def take(config, path, grain, *, replace, dry_run, columns_of, totals_of) -> list[Member]:
         name = _original_name(path.name)
         control = config.zip.control
-        target = _member_target(config, grain, name, name)
+        target = _member_target(config, grain, name)
         if target.exists() and not replace:
-            raise _Refused(f"already processed: {target}")
+            raise _Refused(_taken_already(config, target))
         member = Member(name, str(target), control.where)
         if control.where == "inline":
             member.recon_source = f"{control.line} line"
@@ -942,7 +1069,6 @@ def _extract_zip(
     columns_of: ColumnsOf | None,
     totals_of: TotalsOf | None,
 ) -> list[Member]:
-    zip_name = path.name
     control = config.zip.control
     with _open(path) as archive:
         infos, controls = _plan(config, archive)
@@ -950,9 +1076,9 @@ def _extract_zip(
         paired = _pair_controls(config, names, controls) if control.where == "file" else {}
         members: list[Member] = []
         for name in names:
-            target = _member_target(config, grain, zip_name, name)
+            target = _member_target(config, grain, name)
             if target.exists() and not replace:
-                raise _Refused(f"already processed: {target}")
+                raise _Refused(_taken_already(config, target))
             member = Member(name, str(target), control.where)
             if control.where == "file":
                 source, row = paired[name]
@@ -966,32 +1092,48 @@ def _extract_zip(
             members.append(member)
         if dry_run:
             return members
+        # Three steps, so the pipeline never sees a delivery that is only partly there or unchecked:
+        #   1. every file in the zip, the control files and any other, is read through and its
+        #      checksum checked;
+        #   2. every data file is written under a hidden name and checked against its control: its
+        #      row count and its sum must be the control's;
+        #   3. only when all of them agree are they renamed into place, one after another.
+        # A failure in any step removes whatever this call wrote.
+        staged: list[tuple[Path, Path]] = []
         written: list[Path] = []
         partial: Path | None = None
         try:
+            bad = archive.testzip()
+            if bad is not None:
+                raise _Refused(f"corrupt or truncated zip: bad checksum for {bad}")
             for info, member in zip(infos, members, strict=True):
                 skip = control.line if control.where == "inline" else None
                 partial, line, header = _stage_member(archive, info, Path(member.path), skip)
+                staged.append((partial, Path(member.path)))
                 if skip:
                     _inline(config, member, line, header)
                 problem = _sum_column_problem(config, partial, member.member, columns_of=columns_of)
                 if problem:
-                    raise _Refused(problem)
+                    raise _Refused(problem, member=member.member)
                 _require_match(config, member, partial, totals_of)
-                _commit(partial, Path(member.path))
                 partial = None
-                written.append(Path(member.path))
+            for ready, final in staged:
+                _commit(ready, final)
+                written.append(final)
         except (_Refused, zipfile.BadZipFile, EOFError, OSError) as error:
             if partial is not None:
                 partial.unlink(missing_ok=True)
+            for ready, _ in staged:
+                ready.unlink(missing_ok=True)
             for done in written:
                 done.unlink(missing_ok=True)
             if isinstance(error, _Refused):
+                if error.members is None:
+                    error.members = members  # so each file of the delivery can be recorded
                 raise
             if isinstance(error, OSError):
-                raise _Refused(
-                    f"could not write {info.filename}: {error}", where="inbound"
-                ) from None
+                folder = Path(config.path.rstrip("/")) / grain
+                raise _Refused(f"could not write into {folder}: {error}", where="inbound") from None
             raise _Refused(f"corrupt or truncated zip: {error}") from None
     return members
 
@@ -1014,9 +1156,9 @@ def zip_history(
     meta = f"{require_catalog(catalog)}.framework_meta"
     listed = ", ".join(sql_string(pid) for pid in sorted(pipeline_ids))
     where = (
-        f"dataflow IN ({listed}) AND update_id LIKE '{ZIP_UPDATE}%' AND error_message LIKE 'archive:%' "
+        f"dataflow IN ({listed}) AND error_message LIKE 'archive:%' "
         f"AND error_message NOT LIKE '{HELD}%' AND error_message NOT LIKE '{ALREADY}%' "
-        f"AND error_message NOT LIKE '{WAITING}%'"
+        f"AND error_message NOT LIKE '{WAITING}%' AND error_message NOT LIKE '{UNMATCHED}%'"
     )
     columns = "dataflow, src_file_name, status, error_message, recorded_at"
     rows = _rows(
@@ -1061,7 +1203,51 @@ def unpack_zip(
     columns_of: ColumnsOf | None = None,
     totals_of: TotalsOf | None = None,
 ) -> list[Outcome]:
-    """Take one delivery for every table it feeds: all of them, or none."""
+    """Take one delivery for every table it feeds: all of them, or none.
+
+    Whatever becomes of it, what came with it goes the same way (see ``_unpack_zip``), and a date
+    folder this leaves empty is removed, so the inbound folder is ready for the next batch.
+    """
+
+    try:
+        return _unpack_zip(
+            path,
+            tables,
+            now,
+            history,
+            grain=grain,
+            replace=replace,
+            inbound=inbound,
+            columns_of=columns_of,
+            totals_of=totals_of,
+        )
+    finally:
+        _tidy(path.parent, tables[0])
+
+
+def _tidy(folder: Path, config: PipelineConfig) -> None:
+    """Remove a folder directly inside the inbound folder when nothing is left in it. Never the
+    inbound folder itself, and never a folder that still holds anything."""
+
+    try:
+        if folder != inbound_folder(config) and folder.parent == inbound_folder(config):
+            folder.rmdir()  # only an empty folder can be removed
+    except OSError:
+        pass
+
+
+def _unpack_zip(
+    path: Path,
+    tables: list[PipelineConfig],
+    now: datetime,
+    history: dict[tuple[str, str], dict[str, Any]],
+    *,
+    grain: str | None = None,
+    replace: bool = False,
+    inbound: Inbound | None = None,
+    columns_of: ColumnsOf | None = None,
+    totals_of: TotalsOf | None = None,
+) -> list[Outcome]:
 
     name = _original_name(path.name)
     stamp = grain or grain_stamp(tables[0], now)
@@ -1091,9 +1277,17 @@ def unpack_zip(
             return [outcome(c, "FAILED", HELD + held, str(path)) for c in tables]
         seen = [c for c in tables if history.get((c.pipeline_id, name), {}).get("extracted")]
         if seen:
+            beside = _acknowledgements(path, tables, inbound)[
+                1
+            ]  # the acknowledgements it came with
             target = _aside(first, FAILED_FOLDER, stamp, path.name)
             _move(path, target)
+            for ack in beside:
+                _move(ack, _aside(first, FAILED_FOLDER, stamp, ack.name))
+            _keep_controls(tables, target, stamp, FAILED_FOLDER)
             message = f"{ALREADY}{name} was extracted before; reload it with backfill"
+            if beside:
+                message += f". Its acknowledgement file(s) moved with it: {_listed([a.name for a in beside])}"
             return [outcome(c, "FAILED", message, str(target)) for c in tables]
         missing, acks = _acknowledgements(path, tables, inbound)
         if missing:
@@ -1106,16 +1300,15 @@ def unpack_zip(
                     f"{WAITING}{listed} not arrived; the delivery fails after "
                     f"{deadline:%Y-%m-%d %H:%M} UTC"
                 )
-                return [outcome(c, "WARNING", message, str(path)) for c in tables]
-            target = _aside(first, FAILED_FOLDER, stamp, path.name)
-            _move(path, target)
-            for ack in acks:
-                _move(ack, _aside(first, FAILED_FOLDER, stamp, ack.name))
+                return [outcome(c, "FAILED", message, str(path)) for c in tables]
+            # Past its wait the delivery fails every run, and stays where it is: nothing is moved, so
+            # the run after the acknowledgement arrives takes it like any other.
             message = (
                 f"{ACK_MISSING}{listed} did not arrive within "
-                f"{_wait_text(wait)} of the delivery ({arrived:%Y-%m-%d %H:%M} UTC)"
+                f"{_wait_text(wait)} of the delivery ({arrived:%Y-%m-%d %H:%M} UTC); the delivery "
+                "is left in place and fails each run until it arrives"
             )
-            return [outcome(c, "FAILED", message, str(target)) for c in tables]
+            return [outcome(c, "FAILED", message, str(path)) for c in tables]
     if not first.zip.packed and len(tables) > 1:
         names = ", ".join(c.pipeline_id for c in tables)
         message = f"{ARCHIVE}{name} matches more than one inbound table ({names}); left in place"
@@ -1142,6 +1335,7 @@ def unpack_zip(
         _move(path, target)
         for ack in acks:
             _move(ack, _aside(first, FAILED_FOLDER, stamp, ack.name))
+        _keep_controls(tables, target, stamp, FAILED_FOLDER)
         rows = []
         for config in tables:
             row = outcome(config, "FAILED", ARCHIVE + str(refused), str(target))
@@ -1151,10 +1345,11 @@ def unpack_zip(
             row.recon_sum = refused.recon_sum
             row.recon_actual_count = refused.actual_count
             row.recon_actual_sum = refused.actual_sum
+            row.members = _refused_members(refused, str(target))
             rows.append(row)
         return rows
-    in_place = path.parent == volume_root(first.path) / UNPACKED_FOLDER / stamp
-    target = path if in_place else _aside(first, UNPACKED_FOLDER, stamp, path.name)
+    in_place = path.parent == volume_root(first.path) / ARCHIVE_FOLDER / stamp
+    target = path if in_place else _aside(first, ARCHIVE_FOLDER, stamp, path.name)
     manifest = {
         "zip": name,
         "grain": stamp,
@@ -1163,11 +1358,14 @@ def unpack_zip(
     }
     if acks:
         manifest["acknowledged_by"] = [ack.name for ack in acks]
+    saved = _save_controls(tables, path, stamp) if path.exists() else []
+    if saved:
+        manifest["controls"] = [control.name for control in saved]
     if target != path and path.exists():  # a plain file moved into the raw path leaves nothing
         _move(path, target)
     target.parent.mkdir(parents=True, exist_ok=True)
     for ack in acks:
-        _move(ack, _aside(first, UNPACKED_FOLDER, stamp, ack.name))
+        _move(ack, _aside(first, ARCHIVE_FOLDER, stamp, ack.name))
     _write_json(manifest_path(target), manifest)
     return [
         outcome(
@@ -1175,12 +1373,269 @@ def unpack_zip(
             "PROCESSED",
             f"{EXTRACTED}{len(extracted[config.pipeline_id])} file(s) into "
             f"{Path(config.path.rstrip('/')) / stamp}"
+            + _verified_text(extracted[config.pipeline_id])
+            + (
+                f"; control file(s) kept in {saved[0].parent}: {_listed([s.name for s in saved])}"
+                if saved
+                else ""
+            )
             + (f"; acknowledged by {', '.join(a.name for a in acks)}" if acks else ""),
             str(target),
             extracted[config.pipeline_id],
         )
         for config in tables
     ]
+
+
+def _verified_text(members: list[Member]) -> str:
+    """What each file held when it was checked against its control, before it was placed."""
+
+    checked = [m for m in members if m.verified_count is not None]
+    if not checked:
+        return ""
+    parts = [
+        f"{m.member}: {m.verified_count} rows"
+        + (f", sum {m.verified_sum}" if m.verified_sum is not None else "")
+        + f" = control {m.recon_source}"
+        for m in checked
+    ]
+    return f"; verified against its control before loading: {_listed(parts, limit=3)}"
+
+
+def describe_zip_files(dataflow: str, items: list[dict[str, Any]]) -> None:
+    """Say, on each file's ledger row, which zip it came from and what its control said.
+
+    Called as the pipeline writes the file rows, so a file that loaded and reconciled is a complete
+    row at once and nothing is written for it afterwards. The zip is found by the date folder the
+    file is in (``<volume>/_archive/<date>/``) and its manifest. A file from no zip is left as it is.
+    """
+
+    manifests: dict[Path, list[tuple[Path, dict[str, Any]]]] = {}
+    for item in items:
+        raw = item.get("src_file_path")
+        volume = volume_root(str(raw)) if raw else None
+        if volume is None:
+            continue
+        original = plain_path(str(raw))
+        for folder in (ARCHIVE_FOLDER, LEGACY_ARCHIVE_FOLDER):
+            base = volume / folder / Path(original).parent.name
+            if base not in manifests:
+                manifests[base] = _manifests_in(base)
+            for zip_path, manifest in manifests[base]:
+                members = manifest.get("tables", {}).get(dataflow, [])
+                member = next((m for m in members if plain_path(m["path"]) == original), None)
+                if member is None:
+                    continue
+                item["src_object"] = str(zip_path)
+                item["recon_where"] = member.get("recon_where")
+                item["recon_source"] = member.get("recon_source")
+                item["recon_count"] = member.get("recon_count")
+                item["recon_sum"] = member.get("recon_sum")
+                # what the pipeline read, and what the file held when it was checked before it was
+                # placed: the figures the control was matched against
+                item["recon_actual_count"] = item.get("rows_read")
+                item["recon_actual_sum"] = member.get("verified_sum")
+                break
+            else:
+                continue
+            break
+
+
+def _manifests_in(folder: Path) -> list[tuple[Path, dict[str, Any]]]:
+    if not folder.is_dir():
+        return []
+    found = []
+    for entry in sorted(folder.glob("*.json")):
+        zip_path = entry.with_name(entry.name[: -len(".json")])
+        manifest = read_manifest(zip_path)
+        if manifest is not None:
+            found.append((zip_path, manifest))
+    return found
+
+
+def _package(zip_path: Path) -> list[Path]:
+    """What came with a delivery, beside it in the archive: its manifest, the control files kept from
+    it, and the acknowledgement files that released it."""
+
+    manifest = read_manifest(zip_path)
+    if manifest is None:
+        return []
+    names = [manifest_path(zip_path).name, *manifest.get("controls", [])]
+    names += manifest.get("acknowledged_by", [])
+    return [zip_path.parent / n for n in dict.fromkeys(names) if (zip_path.parent / n).is_file()]
+
+
+def _move_package(
+    config: PipelineConfig, zip_path: Path, folder: str, grain: str | None = None
+) -> Path:
+    """Move a delivery into ``<volume>/<folder>/<grain>/`` with everything that came with it: its
+    control files, its acknowledgement files and its manifest. Returns the zip's new path.
+
+    A delivery is in one place only, whole, so a reprocess finds all of it where the zip is.
+    """
+
+    grain = grain or zip_path.parent.name
+    companions = _package(zip_path) or _companions_beside(
+        config, zip_path
+    )  # before the manifest moves
+    # a copy parked beside an earlier one carries a timestamp: it goes back under its own name
+    target = _aside(config, folder, grain, _original_name(zip_path.name))
+    _move(zip_path, target)
+    for companion in companions:
+        _move(companion, _aside(config, folder, grain, _original_name(companion.name)))
+    return target
+
+
+def _ack_names(config: PipelineConfig, zip_path: Path) -> list[str]:
+    ack = config.zip.acknowledge
+    if ack is None:
+        return []
+    try:
+        return [f"{n}{ack.suffix}" for n in _kind(config).acknowledged(config, zip_path)]
+    except _Refused:
+        return []
+
+
+def _companions_beside(config: PipelineConfig, zip_path: Path) -> list[Path]:
+    """The control and acknowledgement files of a delivery that has no manifest beside it, found by
+    name: a delivery parked when it was refused (before it was extracted) has none. They were parked
+    with it, possibly under a timestamp, and travel with it again when it is taken back. The newest of
+    each name is taken."""
+
+    folder = zip_path.parent
+    wanted: list[str] = []
+    try:
+        if config.zip.packed and config.zip.control.where == "file":
+            wanted += _control_names(config, zip_path)
+        if config.zip.acknowledge is not None:
+            wanted += [
+                f"{n}{config.zip.acknowledge.suffix}"
+                for n in _kind(config).acknowledged(config, zip_path)
+            ]
+    except _Refused:
+        return []
+    if not folder.is_dir():
+        return []
+    entries = [e for e in os.scandir(folder) if e.is_file()]
+    found: list[Path] = []
+    for name in dict.fromkeys(wanted):
+        hits = [Path(e.path) for e in entries if _original_name(e.name).upper() == name.upper()]
+        if hits:
+            found.append(max(hits, key=lambda p: p.stat().st_mtime))
+    return found
+
+
+def park_package(config: PipelineConfig, zip_path: Path) -> Path:
+    """Move a delivery that failed into ``_failed/<grain>/``, whole."""
+
+    return _move_package(config, zip_path, FAILED_FOLDER)
+
+
+def _missing_companions(zip_path: Path) -> list[str]:
+    """The files recorded as having come with a delivery that are no longer beside it: its control
+    files and the acknowledgement files that released it. Empty for a zip with no manifest (a corrected
+    copy put in the inbound folder, or one archived before manifests listed them)."""
+
+    manifest = read_manifest(zip_path)
+    if manifest is None:
+        return []
+    recorded = [*manifest.get("controls", []), *manifest.get("acknowledged_by", [])]
+    return [n for n in dict.fromkeys(recorded) if not (zip_path.parent / n).is_file()]
+
+
+def park_delivery_of(config: PipelineConfig, data_path: str) -> Path | None:
+    """The delivery a data file came from, parked whole. Used when that file is parked in ``_failed``
+    (a ``fail`` rule or schema drift blocked it): its zip and control file go with it, so the failed
+    folder holds the file and what it is to be checked against. None when it was not from a delivery."""
+
+    if config.zip is None:
+        return None
+    original = plain_path(data_path)
+    root = volume_root(config.path)
+    if root is None:
+        return None
+    for folder in (ARCHIVE_FOLDER, LEGACY_ARCHIVE_FOLDER):
+        base = root / folder / Path(original).parent.name
+        if not base.is_dir():
+            continue
+        for found in sorted(base.glob("*.json")):
+            zip_path = base / found.name[: -len(".json")]
+            manifest = read_manifest(zip_path)
+            members = (manifest or {}).get("tables", {}).get(config.pipeline_id, [])
+            if zip_path.is_file() and any(plain_path(m["path"]) == original for m in members):
+                return park_package(config, zip_path)
+    return None
+
+
+def _parked_copy(config: PipelineConfig, archived: str) -> Path | None:
+    """Where a delivery went when it was parked in ``_failed`` after it was archived, or None."""
+
+    root = volume_root(config.path)
+    if root is None:
+        return None
+    name = Path(archived).name
+    base = root / FAILED_FOLDER / Path(archived).parent.name
+    for candidate in (base / name, *sorted(base.glob(f"{name}.*"))):
+        if candidate.is_file() and read_manifest(candidate) is not None:
+            return candidate
+    return None
+
+
+def _park_failed(config: PipelineConfig, zip_path: Path, data_paths: list[str]) -> Path:
+    """A delivery that failed after it was extracted: the data files that failed go to ``_failed``
+    (``block_zip``: all of them), with the zip, its control files, acknowledgements and manifest."""
+
+    from lakeflow_framework.failed_files import move_failed
+
+    for data_path in data_paths:
+        move_failed(config.path, data_path)
+    return park_package(config, zip_path)
+
+
+def _keep_controls(tables: list[PipelineConfig], zip_path: Path, stamp: str, folder: str) -> None:
+    """Write a failed zip's control files out beside it, so the failed folder holds what the data
+    was to be checked against. A zip that cannot be read has none to write."""
+
+    try:
+        _save_controls(tables, zip_path, stamp, folder)
+    except (_Refused, OSError):
+        log.warning(
+            "could not read the control files of %s; the zip is in %s", zip_path.name, zip_path
+        )
+
+
+def _save_controls(
+    tables: list[PipelineConfig], path: Path, stamp: str, folder: str = ARCHIVE_FOLDER
+) -> list[Path]:
+    """Write each control file of a zip out beside the zip's archive, as the sender wrote it.
+
+    The control files are read from inside the zip to verify the data, and would otherwise be seen
+    nowhere. They go to ``<volume>/_archive/<grain>/`` (``_failed`` for a zip that failed), never to
+    the raw path, so no table reads them.
+    """
+
+    first = tables[0]
+    wanted = [c for c in tables if c.zip.packed and c.zip.control.where == "file"]
+    if not wanted:
+        return []
+    saved: list[Path] = []
+    with _open(path) as archive:
+        for info in archive.infolist():
+            name = info.filename.rsplit("/", 1)[-1]
+            if info.is_dir() or not any(
+                _token(c.zip.control.file, name) is not None for c in wanted
+            ):
+                continue
+            target = _aside(first, folder, stamp, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            partial = target.with_name(f".{target.name}.part")
+            try:
+                partial.write_bytes(archive.read(info))
+                os.replace(partial, target)
+            finally:
+                partial.unlink(missing_ok=True)
+            saved.append(target)
+    return saved
 
 
 def _acknowledgements(
@@ -1267,6 +1722,132 @@ def _move(source: Path, target: Path) -> None:
     log.info("moved %s to %s", source, target)
 
 
+def _refused_members(refused: _Refused, archive: str) -> list[Member]:
+    """Each file a refused delivery was to place, with why it was not: the one that did not match its
+    control carries both figures, and the others say they were held back with it."""
+
+    found: list[Member] = []
+    for member in refused.members or []:
+        if member.member == refused.member:
+            found.append(
+                dataclasses.replace(
+                    member,
+                    verified_count=refused.actual_count,
+                    verified_sum=refused.actual_sum,
+                    problem=f"{refused} (the whole zip was refused, in {archive})",
+                )
+            )
+        else:
+            blame = f"{refused.member} does not pass" if refused.member else "the zip was refused"
+            found.append(
+                dataclasses.replace(
+                    member, problem=f"not placed: {blame}, so none of the zip was (in {archive})"
+                )
+            )
+    return found
+
+
+def _member_rows(
+    config: PipelineConfig, outcome: Outcome, update_id: str, now: datetime
+) -> list[dict[str, Any]]:
+    """One ``ledger_detail`` row for each file of a refused delivery: the file's own name and path,
+    the control file and what it said, and what the file held. Its message does not start with
+    ``archive:``, which is how a zip's own row is told from a file's."""
+
+    return [
+        {
+            **_base_row(config, update_id, now),
+            "status": "FAILED",
+            "src_object": outcome.path,
+            "src_file_path": member.path,
+            "src_file_name": member.member,
+            "error_message": member.problem,
+            # a refused file was never loaded: what it held is read, and all of it is not kept
+            "rows_read": member.verified_count or 0,
+            "rows_dropped": member.verified_count or 0,
+            "recon_where": member.recon_where,
+            "recon_source": member.recon_source,
+            "recon_count": member.recon_count,
+            "recon_sum": member.recon_sum,
+            "recon_actual_count": member.verified_count,
+            "recon_actual_sum": member.verified_sum,
+        }
+        for member in outcome.members
+        if outcome.status == "FAILED" and member.problem
+    ]
+
+
+def _unmatched_outcomes(inbound: Inbound, now: datetime) -> list[Outcome]:
+    """One FAILED row per table for each file in an inbound folder that no table's glob takes."""
+
+    rows: list[Outcome] = []
+    for path, held, tables in inbound.folders:
+        root = inbound_folder(tables[0])
+        message = (
+            f"{UNMATCHED}{path.name}/ is a folder inside {path.parent}, two levels below "
+            f"{root.name}/. Deliveries are read from {root.name}/ and from the folders directly "
+            f"inside it (a date folder), so its {len(held)} file(s) were not taken: "
+            f"{_listed(held)}. Move them up one level"
+        )
+        stamp = grain_stamp(tables[0], now)
+        for config in tables:
+            rows.append(
+                Outcome(
+                    config.pipeline_id,
+                    f"{path.name}/",
+                    str(path),
+                    "FAILED",
+                    message,
+                    stamp,
+                    [],
+                    config.zip.control.where,
+                    None,
+                )
+            )
+    for path, tables in inbound.orphans:
+        message = (
+            f"{UNMATCHED}{path.name} is an acknowledgement file with no delivery beside it in "
+            f"{path.parent}. It was left in place, and it would release a delivery of that name "
+            "that arrives later: remove it if its delivery has gone"
+        )
+        stamp = grain_stamp(tables[0], now)
+        for config in tables:
+            rows.append(
+                Outcome(
+                    config.pipeline_id,
+                    path.name,
+                    str(path),
+                    "FAILED",
+                    message,
+                    stamp,
+                    [],
+                    config.zip.control.where,
+                    None,
+                )
+            )
+    for path, tables in inbound.unmatched:
+        patterns = ", ".join(sorted({c.zip.glob for c in tables}))
+        message = (
+            f"{UNMATCHED}{path.name} is in {path.parent} but matches none of: {patterns}. "
+            "It was left in place. Names are matched in any case: check its name against the glob"
+        )
+        stamp = grain_stamp(tables[0], now)
+        for config in tables:
+            outcome = Outcome(
+                config.pipeline_id,
+                path.name,
+                str(path),
+                "FAILED",
+                message,
+                stamp,
+                [],
+                config.zip.control.where,
+                None,
+            )
+            rows.append(outcome)
+    return rows
+
+
 def unpack_zips(
     spark: Any,
     catalog: str,
@@ -1282,6 +1863,16 @@ def unpack_zips(
     now = now or datetime.now(UTC)
     zipped = [c for c in configs if c.zip is not None]
     inbound = scan_inbound(zipped)
+    by_id = {c.pipeline_id: c for c in zipped}
+    update_id = f"{ZIP_UPDATE}{run_id}"
+    unmatched = _unmatched_outcomes(inbound, now)
+    for o in unmatched:
+        log.warning("%s %s: %s", o.pipeline_id, o.zip_name, o.message)
+    # A file no glob takes is recorded as FAILED, with the globs it was checked against, so the
+    # ledger says why nothing loaded. It fails the ledger row, not the job: a folder may be shared with other jobs.
+    write_rows(
+        spark, catalog, [_archive_row(by_id[o.pipeline_id], o, update_id, now) for o in unmatched]
+    )
     if not inbound.deliveries:
         log.info("unpack: no delivery waiting")
         return []
@@ -1301,27 +1892,37 @@ def unpack_zips(
                 totals_of=totals_of,
             )
         )
-    by_id = {c.pipeline_id: c for c in zipped}
-    update_id = f"{ZIP_UPDATE}{run_id}"
     write_rows(
         spark,
         catalog,
-        [_archive_row(by_id[o.pipeline_id], o, update_id, now) for o in outcomes],
+        [
+            *[_archive_row(by_id[o.pipeline_id], o, update_id, now) for o in outcomes],
+            *[
+                row
+                for o in outcomes
+                for row in _member_rows(by_id[o.pipeline_id], o, update_id, now)
+            ],
+        ],
     )
     write_ledger_rows(
         spark,
         catalog,
         [
-            _ledger_row(by_id[o.pipeline_id], o, update_id, now)
+            _ledger_row(by_id[o.pipeline_id], o, update_id, now, effective_run_as(spark))
             for o in outcomes
             if o.recon_actual_count is not None
         ],
         now,
     )
-    failed = [o for o in outcomes if o.status == "FAILED"]
+    # A delivery still inside its wait is recorded FAILED (it is not complete) but does not stop the
+    # job by itself: it may arrive on the next run.
+    for o in outcomes:
+        if o.message.startswith(WAITING):
+            log.warning("%s %s: still waiting. %s", o.pipeline_id, o.zip_name, o.message)
+    failed = [o for o in outcomes if o.status == "FAILED" and not o.message.startswith(WAITING)]
     for o in failed:
         log.error("%s %s: %s", o.pipeline_id, o.zip_name, o.message)
-    if failed and not any(o.status != "FAILED" for o in outcomes):
+    if failed and all(o.status == "FAILED" for o in outcomes):
         raise ZipFailure(_summary(failed))
     return outcomes
 
@@ -1362,8 +1963,7 @@ def _summary(failed: list[Outcome]) -> str:
 def detail_schema() -> str:
     from lakeflow_framework.pipeline_metrics import DETAIL_SCHEMA
 
-    recon = ", ".join(f"{c} {_RECON_TYPES.get(c, 'STRING')}" for c in RECON_COLUMNS)
-    return f"{DETAIL_SCHEMA}, {recon}"
+    return DETAIL_SCHEMA  # the recon columns are part of it
 
 
 def write_rows(spark: Any, catalog: str, rows: list[dict[str, Any]]) -> None:
@@ -1373,10 +1973,10 @@ def write_rows(spark: Any, catalog: str, rows: list[dict[str, Any]]) -> None:
         return
     from lakeflow_framework.pipeline_metrics import DETAIL_COLUMNS
 
-    columns = (*DETAIL_COLUMNS, *RECON_COLUMNS)
+    columns = DETAIL_COLUMNS
     records = [
         tuple(
-            _decimal(row.get(c)) if c in _RECON_TYPES and "sum" in c else row.get(c)
+            detail_value(c, _decimal(row.get(c)) if c in _DETAIL_SUMS else row.get(c))
             for c in columns
         )
         for row in rows
@@ -1387,12 +1987,127 @@ def write_rows(spark: Any, catalog: str, rows: list[dict[str, Any]]) -> None:
     )
 
 
+_STAGE = "_lff_ledger_stage"
+# What a failure after the load changes in a row. Nothing else of it is touched.
+_FAILURE_COLUMNS = (
+    "recorded_at",
+    "status",
+    "src_object",
+    "rows_read",
+    "rows_inserted",
+    "rows_quarantined",
+    "rows_dropped",
+    "error_message",
+    "recon_where",
+    "recon_source",
+    "recon_count",
+    "recon_sum",
+    "recon_actual_count",
+    "recon_actual_sum",
+    "sum_breakdown",
+)
+
+
+def _records(rows: list[dict[str, Any]], extra: tuple[str, ...] = ()) -> list[tuple]:
+    from lakeflow_framework.pipeline_metrics import DETAIL_COLUMNS
+
+    columns = (*DETAIL_COLUMNS, *extra)
+    return [
+        tuple(
+            detail_value(c, _decimal(row.get(c)) if c in _DETAIL_SUMS else row.get(c))
+            for c in columns
+        )
+        for row in rows
+    ]
+
+
+def update_failed_files(spark: Any, catalog: str, rows: list[dict[str, Any]]) -> None:
+    """Mark the files that failed after the load. The pipeline wrote each file's row as PROCESSED;
+    that row is updated in place to FAILED, with the recon details. A file the pipeline never read has
+    no row, so it gets one. A file that loaded and reconciled is not written to at all."""
+
+    if not rows:
+        return
+    meta = f"{require_catalog(catalog)}.framework_meta"
+    spark.createDataFrame(_records(rows), detail_schema()).createOrReplaceTempView(_STAGE)
+    assignments = ", ".join(f"{c} = s.{c}" for c in _FAILURE_COLUMNS)
+    spark.sql(
+        f"MERGE INTO {meta}.ledger_detail AS t USING {_STAGE} AS s "
+        "ON t.dataflow = s.dataflow AND t.update_id = s.update_id "
+        "AND regexp_replace(t.src_file_path, '^dbfs:', '') "
+        "= regexp_replace(s.src_file_path, '^dbfs:', '') "
+        f"WHEN MATCHED THEN UPDATE SET {assignments} WHEN NOT MATCHED THEN INSERT *"
+    )
+
+
+_DETAIL_ONLY = (
+    "src_object",
+    "recon_where",
+    "recon_source",
+    "recon_count",
+    "recon_sum",
+    "recon_actual_count",
+    "recon_actual_sum",
+)
+
+
+def complete_files(spark: Any, catalog: str, rows: list[dict[str, Any]]) -> None:
+    """Fill which zip a file came from, and what its control said, on a row already written for the
+    same update. Nothing else of the row changes, and a file with no row is not given one."""
+
+    if not rows:
+        return
+    meta = f"{require_catalog(catalog)}.framework_meta"
+    spark.createDataFrame(_records(rows), detail_schema()).createOrReplaceTempView(_STAGE)
+    assignments = ", ".join(f"{c} = s.{c}" for c in _DETAIL_ONLY)
+    spark.sql(
+        f"MERGE INTO {meta}.ledger_detail AS t USING {_STAGE} AS s "
+        "ON t.dataflow = s.dataflow AND t.update_id = s.update_id "
+        "AND regexp_replace(t.src_file_path, '^dbfs:', '') "
+        "= regexp_replace(s.src_file_path, '^dbfs:', '') "
+        f"WHEN MATCHED THEN UPDATE SET {assignments}"
+    )
+
+
+def update_failed_zip(spark: Any, catalog: str, row: dict[str, Any], was_at: str) -> None:
+    """Mark a zip that failed after the load. Unpack wrote its row; that row (found by where the zip
+    was) is updated to FAILED with the details, and the zip's new path."""
+
+    from lakeflow_framework.pipeline_metrics import DETAIL_COLUMNS
+
+    meta = f"{require_catalog(catalog)}.framework_meta"
+    records = [(*_records([row])[0], was_at)]
+    spark.createDataFrame(records, f"{detail_schema()}, was_at STRING").createOrReplaceTempView(
+        _STAGE
+    )
+    assignments = ", ".join(f"{c} = s.{c}" for c in (*_FAILURE_COLUMNS, "src_file_path"))
+    columns = DETAIL_COLUMNS
+    spark.sql(
+        f"MERGE INTO {meta}.ledger_detail AS t USING {_STAGE} AS s "
+        "ON t.dataflow = s.dataflow AND t.src_file_path = s.was_at "
+        f"AND t.error_message LIKE '{ARCHIVE}%' "
+        f"WHEN MATCHED THEN UPDATE SET {assignments} "
+        f"WHEN NOT MATCHED THEN INSERT ({', '.join(columns)}) "
+        f"VALUES ({', '.join('s.' + c for c in columns)})"
+    )
+
+
+def _failed_message(unpack_message: str, summary_message: str) -> str:
+    """The zip's message once it has failed after the load: what unpack said (so it still reads as
+    extracted), and why it failed. Applied again, it gives the same message."""
+
+    kept = unpack_message.split("; failed after the load: ")[0]
+    return f"{kept}; failed after the load: {summary_message.removeprefix(ARCHIVE)}"
+
+
 def _ledger_row(
-    config: PipelineConfig, outcome: Outcome, update_id: str, now: datetime
+    config: PipelineConfig, outcome: Outcome, update_id: str, now: datetime, run_as: str = ""
 ) -> dict[str, Any]:
     """One ``load_ledger`` row for a delivery refused before anything was written."""
 
-    read = outcome.recon_actual_count or 0
+    files = _member_rows(config, outcome, update_id, now)
+    total = _parent_figures(files) if files else {}
+    read = total.get("rows_read", outcome.recon_actual_count or 0)
     return {
         "layer": "bronze",
         "job_name": config.job_name or f"{config.source_system}_{config.delivery or 'adhoc'}",
@@ -1403,12 +2118,14 @@ def _ledger_row(
         "target_status": "FAILED",
         "ended_at": now,
         "target_table": config.table_name("bronze"),
-        "source_kind": "volume_files",
+        "source_kind": config.source_kind or "volume_files",
+        "run_as": config.run_as or run_as,
+        "job_run_id": update_id.removeprefix(ZIP_UPDATE),
         "rows_read": read,
         "rows_inserted": 0,
         "rows_dropped": read,
-        "files_read": 1,
-        "files_failed": 1,
+        "files_read": len(files) or 1,
+        "files_failed": len(files) or 1,
         "failure_reason": outcome.message,
     }
 
@@ -1454,7 +2171,10 @@ def _base_row(config: PipelineConfig, update_id: str, now: datetime) -> dict[str
 def _archive_row(
     config: PipelineConfig, outcome: Outcome, update_id: str, now: datetime
 ) -> dict[str, Any]:
-    return {
+    """The zip's own row. For a refused delivery it is the parent of its files' rows: their counts
+    and recon figures added up. Otherwise nothing was loaded, and it counts nothing."""
+
+    row = {
         **_base_row(config, update_id, now),
         "status": outcome.status,
         "src_object": outcome.path,
@@ -1469,6 +2189,48 @@ def _archive_row(
         "recon_sum": outcome.recon_sum,
         "recon_actual_count": outcome.recon_actual_count,
         "recon_actual_sum": outcome.recon_actual_sum,
+    }
+    files = _member_rows(config, outcome, update_id, now)
+    if files:
+        row.update(_parent_figures(files))
+    elif outcome.status == "PROCESSED":
+        row.update(_verified_figures(outcome.members))
+    return _as_parent(row)
+
+
+_PARENT_COUNTS = (
+    "rows_read",
+    "rows_inserted",
+    "rows_quarantined",
+    "rows_dropped",
+    "sum_breakdown",
+)
+
+
+def _as_parent(row: dict[str, Any]) -> dict[str, Any]:
+    """A zip's own row, for ``ledger_detail``: it counts no rows, so there is no figure to disagree
+    with its files' rows. What it adds up is the recon: the controls' figures and the files'."""
+
+    return {**row, **dict.fromkeys(_PARENT_COUNTS)}
+
+
+def _verified_figures(members: list[Member]) -> dict[str, Any]:
+    """What unpack checked for a zip, added up over its files: the controls' count and sum, and the
+    rows and sum the files held. On the zip's own row they say the load was checked, with no row
+    written for it afterwards."""
+
+    checked = [m for m in members if m.verified_count is not None]
+    if not checked:
+        return {}
+    wanted = [m for m in checked if m.recon_count is not None]
+    sums = [m for m in checked if m.recon_sum is not None and m.verified_sum is not None]
+    return {
+        "recon_count": sum(m.recon_count for m in wanted) if wanted else None,
+        "recon_actual_count": sum(m.verified_count for m in checked),
+        "recon_sum": sum((Decimal(m.recon_sum) for m in sums), Decimal(0)) if sums else None,
+        "recon_actual_sum": (
+            sum((Decimal(m.verified_sum) for m in sums), Decimal(0)) if sums else None
+        ),
     }
 
 
@@ -1520,7 +2282,8 @@ def _sums(
     for chunk in _chunks(_both_forms(paths)):
         listed = ", ".join(sql_string(p) for p in chunk)
         union = " UNION ALL ".join(
-            f"SELECT {SRC_FILE_PATH} AS path, `{column}` AS value FROM {table} "
+            f"SELECT {SRC_FILE_PATH} AS path, try_cast(`{column}` AS DECIMAL(38,9)) AS value "
+            f"FROM {table} "
             f"WHERE {SRC_FILE_PATH} IN ({listed}) AND {INGEST_TIMESTAMP} >= TIMESTAMP '{bound}+00:00'"
             for table in tables
         )
@@ -1532,7 +2295,84 @@ def _sums(
     return totals
 
 
-def _compare(member: Member, loaded: dict[str, Any] | None, total: Decimal | None) -> str:
+def _stored_counts(
+    spark: Any, config: PipelineConfig, paths: list[str], since: datetime
+) -> dict[str, int]:
+    """How many rows are physically in bronze and quarantine for each file, counted in the tables
+    and not taken from the pipeline's report. Empty when nothing can be counted."""
+
+    from lakeflow_framework.config import INGEST_TIMESTAMP
+
+    tables = [config.table_name("bronze")]
+    if config.has_quarantine:
+        tables.append(config.table_name("quarantine"))
+    bound = since.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    stored: dict[str, int] = {}
+    for chunk in _chunks(_both_forms(paths)):
+        listed = ", ".join(sql_string(p) for p in chunk)
+        union = " UNION ALL ".join(
+            f"SELECT {SRC_FILE_PATH} AS path FROM {table} "
+            f"WHERE {SRC_FILE_PATH} IN ({listed}) AND {INGEST_TIMESTAMP} >= TIMESTAMP '{bound}+00:00'"
+            for table in tables
+        )
+        for row in _rows(spark.sql(f"SELECT path, count(*) AS n FROM ({union}) GROUP BY path")):
+            key = plain_path(str(row["path"]))
+            stored[key] = stored.get(key, 0) + int(row["n"] or 0)
+    return stored
+
+
+def _completeness(member: Member, row: dict[str, Any], stored: dict[str, int], path: str) -> str:
+    """Why the load of this file is not complete, or empty when it is.
+
+    Every row of the file is either stored (bronze or quarantine, counted in the tables) or dropped by
+    a rule (the pipeline's count, exact when a table has such a rule). Together they must be the rows
+    the sender's control says the file holds, or, when it gives none, the rows the pipeline read.
+    """
+
+    if not stored:
+        return ""  # the tables could not be counted at all, which says nothing about this file
+    read = int(row.get("rows_read") or 0)
+    expected = member.recon_count if member.recon_count is not None else read
+    found, dropped = stored.get(path, 0), int(row.get("rows_dropped") or 0)
+    if found + dropped == expected:
+        return ""
+    return (
+        f"incomplete load: {member.recon_source or 'the pipeline'} says {expected} row(s) for "
+        f"{member.member}, but {found} are stored in bronze and quarantine and {dropped} were dropped "
+        f"({found + dropped} in all; the pipeline read {read}, and reported "
+        f"{int(row.get('rows_inserted') or 0)} inserted, {int(row.get('rows_quarantined') or 0)} "
+        "quarantined)"
+    )
+
+
+def _breakdown(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A ledger row's ``sum_breakdown`` as a dict, or None when it has none (written before it was)."""
+
+    value = (row or {}).get("sum_breakdown")
+    if value is None:
+        return None
+    return value.asDict() if hasattr(value, "asDict") else dict(value)
+
+
+def _row_total(row: dict[str, Any] | None) -> tuple[Decimal | None, str]:
+    """What a file's rows added up to: loaded, quarantined and dropped together, which is the figure
+    the control's sum covers. None for a row that did not record them (written before they were)."""
+
+    if row is None:
+        return None, ""
+    parts = _breakdown(row)
+    if parts is None:
+        return None, ""
+    loaded, quarantined, dropped = (
+        Decimal(str(parts.get(key) or 0)) for key in ("loaded", "quarantined", "dropped")
+    )
+    parts = f"loaded {loaded:f} + quarantined {quarantined:f} + dropped {dropped:f}"
+    return loaded + quarantined + dropped, parts
+
+
+def _compare(
+    member: Member, loaded: dict[str, Any] | None, total: Decimal | None, parts: str = ""
+) -> str:
     """Why this file does not reconcile, or empty when it does."""
 
     if loaded is None:
@@ -1541,11 +2381,7 @@ def _compare(member: Member, loaded: dict[str, Any] | None, total: Decimal | Non
     if member.recon_count is not None and member.recon_count != read:
         return f"recon count: control {member.recon_count}, file {read}"
     if member.recon_sum is not None:
-        expected = Decimal(member.recon_sum)
-        scale = Decimal(1).scaleb(expected.as_tuple().exponent)
-        actual = (total or Decimal(0)).quantize(scale)
-        if actual != expected:
-            return f"recon sum: control {expected}, file {actual}"
+        return _sum_disagreement(member.recon_sum, total, parts)
     return ""
 
 
@@ -1572,16 +2408,41 @@ def reconcile(
     members = [Member(**m) for m in manifest["tables"].get(config.pipeline_id, [])]
     paths = [m.path for m in members]
     loaded = (loaded_rows or (lambda p: _loaded_rows(spark, catalog, config.pipeline_id, p)))(paths)
-    totals = (
-        _sums(spark, config, paths, since) if config.zip.control.sum is not None and loaded else {}
-    )
+    # The sum of a file is what the load recorded: its loaded, quarantined and dropped rows together.
+    # A row written before it was recorded is added up from the tables instead.
+    totals: dict[str, Decimal] = {}
+    parts_of: dict[str, str] = {}
+    if config.zip.control.sum is not None and loaded:
+        for path, row in loaded.items():
+            total, parts = _row_total(row)
+            if total is not None:
+                totals[path], parts_of[path] = total, parts
+        older = [p for p in paths if p in loaded and p not in totals]
+        if older:
+            totals.update(_sums(spark, config, older, since))
+    stored = _stored_counts(spark, config, paths, since) if loaded else {}
     rows: list[dict[str, Any]] = []
     problems: dict[str, str] = {}
+    pipeline_updates: list[str] = []  # the update(s) that loaded these files
     for member in members:
         row = loaded.get(member.path)
-        problem = _compare(member, row, totals.get(member.path))
-        if not problem and row is not None and row.get("status") == "FAILED":
+        if row is not None and row.get("update_id"):
+            pipeline_updates.append(str(row["update_id"]))
+        problem = ""
+        # a file the pipeline blocked fails for the rule that blocked it, not for the figures
+        if row is not None and row.get("status") == "FAILED":
             problem = str(row.get("error_message") or "failed in the pipeline")
+        unparsable = int((_breakdown(row) or {}).get("unparsable") or 0)
+        if not problem and member.recon_sum is not None and unparsable:
+            problem = (
+                f"recon sum: {unparsable} value(s) in {config.zip.control.sum_column} of "
+                f"{member.member} are not numbers, so the sum cannot be checked "
+                f"(control {member.recon_sum} from {member.recon_source})"
+            )
+        if not problem:
+            problem = _compare(member, row, totals.get(member.path), parts_of.get(member.path, ""))
+        if not problem and row is not None:
+            problem = _completeness(member, row, stored, member.path)
         if problem:
             problems[member.path] = problem
         actual_count = int(row.get("rows_read") or 0) if row is not None else None
@@ -1610,25 +2471,46 @@ def reconcile(
             {
                 **{c: row.get(c) for c in row},
                 "recorded_at": now,
+                "src_object": archive,  # the zip it came from
                 "status": "FAILED" if problem else row.get("status"),
                 "error_message": problem or row.get("error_message"),
                 **recon,
             }
         )
+    # A file that does not reconcile does not stay loaded: its rows are taken out of bronze and
+    # quarantine, whatever on_fail says. With block_zip every file of the zip goes with it.
     blocked = config.zip.on_fail == "block_zip" and problems
-    if blocked:
-        _take_out(spark, config, paths)
+    failing = set(problems) | {plain_path(p) for p in problems}
+    taken = paths if blocked else [p for p in paths if p in problems]
+    if taken:
+        _take_out(spark, config, taken)
         first = next(iter(problems.values()))
         for row in rows:
-            if (
-                row["src_file_path"] not in problems
-                and plain_path(str(row["src_file_path"])) not in problems
-            ):
+            ours = (
+                row["src_file_path"] in failing or plain_path(str(row["src_file_path"])) in failing
+            )
+            if not (blocked or ours):
+                continue  # continue: a file that reconciled stays loaded
+            if not ours:
                 row["error_message"] = f"zip blocked: another file failed ({first})"
             row["status"] = "FAILED"
             row["rows_dropped"] = int(row.get("rows_read") or 0)
             row["rows_inserted"] = 0
             row["rows_quarantined"] = 0
+            # taken out of the tables: all of its amount is now dropped
+            before = _breakdown(row) or {}
+            row["sum_breakdown"] = {
+                "loaded": Decimal(0),
+                "quarantined": Decimal(0),
+                "dropped": sum(
+                    (
+                        Decimal(str(before.get(k) or 0))
+                        for k in ("loaded", "quarantined", "dropped")
+                    ),
+                    Decimal(0),
+                ),
+                "unparsable": before.get("unparsable") or 0,
+            }
     matched = len(members) - len(problems)
     warned = any(r.get("status") == "WARNING" for r in rows)
     status = "FAILED" if problems else ("WARNING" if warned else "PROCESSED")
@@ -1637,8 +2519,17 @@ def reconcile(
         message += f"; {len(problems)} did not: {next(iter(problems.values()))}"
         if blocked:
             message += "; every file of the zip taken out of bronze and quarantine"
+        else:
+            message += (
+                "; the rows of the file(s) that did not were taken out of bronze and quarantine"
+            )
+    # The zip's row is the parent: its counts are its files' added up, and it carries the id of the
+    # pipeline update that loaded them, so the two can be joined. With no file loaded there is no
+    # pipeline update, and it keeps the zip task's own id.
+    parent_update = sorted(set(pipeline_updates))[-1] if pipeline_updates else update_id
     summary = {
-        **_base_row(config, update_id, now),
+        **_base_row(config, parent_update, now),
+        **_parent_figures(rows),
         "status": status,
         "src_object": archive,
         "src_file_path": archive,
@@ -1648,6 +2539,23 @@ def reconcile(
         "recon_source": config.zip.control.file,
     }
     return rows, summary
+
+
+def _parent_figures(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """A zip's counts and recon figures: those of its files' rows, added up. A figure none of them
+    has stays empty. Count a zip's row or its files' rows, never both."""
+
+    figures: dict[str, Any] = {
+        key: sum(int(r.get(key) or 0) for r in rows)
+        for key in ("rows_read", "rows_inserted", "rows_quarantined", "rows_dropped")
+    }
+    for key in ("recon_count", "recon_actual_count"):
+        found = [int(r[key]) for r in rows if r.get(key) is not None]
+        figures[key] = sum(found) if found else None
+    for key in ("recon_sum", "recon_actual_sum"):
+        found = [Decimal(str(r[key])) for r in rows if r.get(key) is not None]
+        figures[key] = sum(found, Decimal(0)) if found else None
+    return figures
 
 
 def _take_out(spark: Any, config: PipelineConfig, paths: list[str]) -> None:
@@ -1685,17 +2593,26 @@ def reconcile_zips(
 
     by_id = {c.pipeline_id: c for c in configs if c.zip is not None}
     archives = [r for r in _this_run(spark, catalog, run_id) if r["dataflow"] in by_id]
-    failures = [
-        f"{r['src_file_name']}: {r['error_message']}" for r in archives if r["status"] == "FAILED"
-    ]
     extracted = [r for r in archives if str(r["error_message"]).startswith(EXTRACTED)]
+    taken = {id(r) for r in extracted}  # these are reconciled again below, and say if they fail
+    failures = [
+        f"{r['src_file_name']}: {r['error_message']}"
+        for r in archives
+        if r["status"] == "FAILED" and id(r) not in taken
+    ]
     if extracted:
         _settle(spark, catalog, by_id, extracted, sleep)
     now = now or datetime.now(UTC)
     written: list[dict[str, Any]] = []
+    extracted_updates: dict[str, set[str]] = {}
     for row in extracted:
         config = by_id[row["dataflow"]]
         manifest = read_manifest(row["src_file_path"])
+        # the load may already have parked the delivery in _failed (a data file was blocked by a fail
+        # rule), so the manifest is read from where it was parked, and the reason stays the real one
+        parked_already = _parked_copy(config, row["src_file_path"]) if manifest is None else None
+        if parked_already is not None:
+            manifest = read_manifest(parked_already)
         if manifest is None:
             failures.append(f"{row['src_file_name']}: its manifest is missing")
             continue
@@ -1710,13 +2627,99 @@ def reconcile_zips(
             since=since,
             now=now,
         )
-        written.extend([*rows, summary])
+        extracted_updates.setdefault(config.pipeline_id, set()).update(
+            str(r["update_id"])
+            for r in rows
+            if not str(r.get("update_id", "")).startswith(ZIP_UPDATE)
+        )
         if summary["status"] == "FAILED":
             failures.append(f"{manifest['zip']}: {summary['error_message']}")
-    write_rows(spark, catalog, written)
+            archive = str(row["src_file_path"])
+            # a failed delivery leaves nowhere but _failed: its data files that failed (all of them
+            # with block_zip), and the zip with its control files, acknowledgements and manifest
+            data = [
+                str(r["src_file_path"])
+                for r in rows
+                if r.get("status") == "FAILED" and str(r.get("src_file_path")) != archive
+            ]
+            try:
+                parked = (
+                    str(parked_already)
+                    if parked_already is not None
+                    else str(_park_failed(config, Path(archive), data))
+                )
+            except OSError:
+                log.exception("%s failed, but could not be moved to _failed", manifest["zip"])
+            else:
+                summary.update(src_object=parked, src_file_path=parked)
+                for r in rows:
+                    if r.get("src_object") == archive:
+                        r["src_object"] = parked
+            # only what failed is written: those files' rows, and the zip's row, updated in place
+            summary["error_message"] = _failed_message(
+                str(row["error_message"]), summary["error_message"]
+            )
+            written.extend(r for r in rows if r.get("status") == "FAILED")
+            written.append(summary)
+            update_failed_files(spark, catalog, [r for r in rows if r.get("status") == "FAILED"])
+            update_failed_zip(spark, catalog, _as_parent(summary), archive)
+            update_failed_run(spark, catalog, [r for r in rows if r.get("status") == "FAILED"])
+    _stamp_job_run(spark, catalog, run_id, extracted_updates)
     if failures:
         raise ZipFailure(f"{len(failures)} zip(s) failed: " + "; ".join(failures[:5]))
     return written
+
+
+def update_failed_run(spark: Any, catalog: str, failed: list[dict[str, Any]]) -> None:
+    """The pipeline reported its update COMPLETED, and the recon then failed files it had loaded and
+    took them out of the tables. Say so on that update's ``load_ledger`` row (found by its update id),
+    so the run and its files agree: the update is FAILED, those files are counted failed, and the
+    rows taken out are no longer counted as loaded or quarantined but as dropped. A row already
+    FAILED (a file blocked by a fail rule) is left as it is."""
+
+    meta = f"{require_catalog(catalog)}.framework_meta"
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in failed:
+        update = str(row.get("update_id") or "")
+        if update and not update.startswith((ZIP_UPDATE, "backfill-")):
+            groups.setdefault((str(row["dataflow"]), update), []).append(row)
+    for (dataflow, update), rows in sorted(groups.items()):
+        removed = sum(int(r.get("rows_read") or 0) for r in rows)
+        reason = (
+            f"{len(rows)} file(s) failed after the load and were taken out of the tables: "
+            + "; ".join(
+                f"{r.get('src_file_name')} ({str(r.get('error_message') or '').removeprefix(ARCHIVE)})"
+                for r in rows[:3]
+            )
+        )
+        kept_loaded = f"greatest(rows_inserted - {removed}, 0)"
+        kept_quarantined = f"greatest(rows_quarantined - greatest({removed} - rows_inserted, 0), 0)"
+        spark.sql(
+            f"UPDATE {meta}.load_ledger SET target_status = 'FAILED', files_failed = {len(rows)}, "
+            f"failure_reason = {sql_string(reason)}, "
+            f"rows_dropped = rows_dropped + (rows_inserted - {kept_loaded}) "
+            f"+ (rows_quarantined - {kept_quarantined}), "
+            f"rows_inserted = {kept_loaded}, rows_quarantined = {kept_quarantined} "
+            f"WHERE dataflow = {sql_string(dataflow)} AND update_id = {sql_string(update)} "
+            "AND target_status <> 'FAILED'"
+        )
+
+
+def _stamp_job_run(spark: Any, catalog: str, run_id: str, updates: dict[str, set[str]]) -> None:
+    """Put this job run's id on the pipeline's own ``load_ledger`` row for each update that loaded a
+    zip's files. The pipeline cannot know which job run started it, and this task knows both; only a
+    row whose ``job_run_id`` is empty is touched, and nothing else of it changes."""
+
+    meta = f"{require_catalog(catalog)}.framework_meta"
+    for dataflow, update_ids in sorted(updates.items()):
+        if not update_ids:
+            continue
+        listed = ", ".join(sql_string(u) for u in sorted(update_ids))
+        spark.sql(
+            f"UPDATE {meta}.load_ledger SET job_run_id = {sql_string(run_id)} "
+            f"WHERE dataflow = {sql_string(dataflow)} AND update_id IN ({listed}) "
+            "AND (job_run_id IS NULL OR job_run_id = '')"
+        )
 
 
 # ----------------------------------------------------------------------------------- backfill
@@ -1753,7 +2756,7 @@ def find_archive(config: PipelineConfig, item: str) -> tuple[Path, str | None]:
     """Where the zip a backfill names is, and the grain it was processed in (None: not yet).
 
     A corrected copy put back in the zip folder is taken first, then the newest copy in
-    ``_failed``, then the one in ``_unpacked``. A full path is taken as given.
+    ``_failed``, then the one in ``_archive``. A full path is taken as given.
     """
 
     root = volume_root(config.path)
@@ -1763,28 +2766,49 @@ def find_archive(config: PipelineConfig, item: str) -> tuple[Path, str | None]:
             raise ValueError(f"{item} is not there")
         grain = (
             path.parent.name
-            if path.parent.parent.name in (FAILED_FOLDER, UNPACKED_FOLDER)
+            if path.parent.parent.name in (FAILED_FOLDER, ARCHIVE_FOLDER, LEGACY_ARCHIVE_FOLDER)
             else None
         )
         return path, grain
     name = _original_name(item)
-    inbound = inbound_folder(config) / name
+    folder = inbound_folder(config)
+    inbound = _waiting_copy(folder, name)
     earlier = _copies(root, name)
     grain = earlier[0].parent.name if earlier else None
-    if inbound.is_file():
+    if inbound is not None:
         return inbound, grain
     if not earlier:
         raise ValueError(
-            f"{name} is not in {inbound.parent}, {FAILED_FOLDER}, or {UNPACKED_FOLDER}"
+            f"{name} is not in {folder} (or a folder directly inside it), {FAILED_FOLDER}, "
+            f"or {ARCHIVE_FOLDER}"
         )
     return earlier[0], grain
 
 
+def _waiting_copy(folder: Path, name: str) -> Path | None:
+    """A delivery of this name waiting in the inbound folder, or in a folder directly inside it
+    (the newest, when several)."""
+
+    if not folder.is_dir():
+        return None
+    direct = folder / name
+    if direct.is_file():
+        return direct
+    inside = [
+        Path(sub.path) / name
+        for sub in os.scandir(folder)
+        if sub.is_dir()
+        and not sub.name.startswith((".", "_"))
+        and (Path(sub.path) / name).is_file()
+    ]
+    return max(inside, key=lambda p: p.stat().st_mtime, default=None)
+
+
 def _copies(root: Path, name: str) -> list[Path]:
-    """Every copy of a zip in ``_failed`` (newest first), then in ``_unpacked``."""
+    """Every copy of a zip in ``_failed`` (newest first), then in ``_archive``."""
 
     found: list[Path] = []
-    for folder in (FAILED_FOLDER, UNPACKED_FOLDER):
+    for folder in (FAILED_FOLDER, ARCHIVE_FOLDER, LEGACY_ARCHIVE_FOLDER):
         base = root / folder
         if not base.is_dir():
             continue
@@ -1832,7 +2856,11 @@ def prepare_backfill(
         items = sorted(
             name
             for (pid, name), seen in history.items()
-            if pid == config.pipeline_id and seen["status"] == "FAILED"
+            if pid == config.pipeline_id
+            and seen["status"] == "FAILED"
+            # a zip still waiting for its acknowledgement is not a reload: the regular run takes it
+            # when the file arrives, and a backfill must not release it without
+            and not str(seen["message"]).startswith(ACK_MISSING)
         )
     if not items:
         return files, []
@@ -1842,6 +2870,14 @@ def prepare_backfill(
         path, grain = find_archive(config, item)
         grain = grain or grain_stamp(config, now)
         name = _original_name(path.name)
+        absent = _missing_companions(path)
+        if absent:
+            # nothing has changed yet: say what is missing, and leave the delivery as it is
+            raise ZipFailure(
+                f"{name} cannot be reprocessed: files that came with it are missing from "
+                f"{path.parent}: {_listed(absent)}. Put them back beside the zip, or give a corrected "
+                f"zip in {inbound_folder(config)}"
+            )
         try:
             members = extract(
                 config,
@@ -1866,23 +2902,26 @@ def prepare_backfill(
         plans.append(Reprocess(path, name, grain, members, stale))
     if not dry_run:
         rows = [
-            _archive_row(
-                config,
-                Outcome(
-                    config.pipeline_id,
-                    plan.name,
-                    str(plan.path),
-                    "PROCESSED",
-                    f"{EXTRACTED}{len(plan.members)} file(s) again into "
-                    f"{Path(config.path.rstrip('/')) / plan.grain}",
-                    plan.grain,
-                    plan.members,
-                    config.zip.control.where,
-                    config.zip.control.file,
+            {
+                **_archive_row(
+                    config,
+                    Outcome(
+                        config.pipeline_id,
+                        plan.name,
+                        str(plan.path),
+                        "PROCESSED",
+                        f"{EXTRACTED}{len(plan.members)} file(s) again into "
+                        f"{Path(config.path.rstrip('/')) / plan.grain}",
+                        plan.grain,
+                        plan.members,
+                        config.zip.control.where,
+                        config.zip.control.file,
+                    ),
+                    f"{ZIP_UPDATE}{run_id}",
+                    now,
                 ),
-                f"{ZIP_UPDATE}{run_id}",
-                now,
-            )
+                "load_kind": "backfill",
+            }
             for plan in plans
         ]
         write_rows(spark, catalog, rows)
@@ -1935,7 +2974,7 @@ def finish_backfill(
     since: datetime,
     now: datetime | None = None,
 ) -> list[str]:
-    """After the reload: each zip's recon, its row, and where it sits now (``_unpacked`` when it
+    """After the reload: each zip's recon, its row, and where it sits now (``_archive`` when it
     reconciled, ``_failed`` when not). Returns the zips that failed."""
 
     now = now or datetime.now(UTC)
@@ -1948,13 +2987,35 @@ def finish_backfill(
             _take_out(spark, config, plan.stale)
             for stale in plan.stale:
                 Path(stale).unlink(missing_ok=True)
-        folder = UNPACKED_FOLDER
+        folder = ARCHIVE_FOLDER
+        earlier = read_manifest(plan.path) or {}  # what came with it; read before it is moved
+        if not earlier:
+            # parked when refused, so no manifest: what was parked with it is found by name
+            beside = _companions_beside(config, plan.path)
+            wanted_acks = {n.upper() for n in _ack_names(config, plan.path)}
+            controls = [
+                _original_name(p.name)
+                for p in beside
+                if _original_name(p.name).upper() not in wanted_acks
+            ]
+            acks = [
+                _original_name(p.name)
+                for p in beside
+                if _original_name(p.name).upper() in wanted_acks
+            ]
+            if controls:
+                earlier["controls"] = controls
+            if acks:
+                earlier["acknowledged_by"] = acks
         manifest = {
             "zip": plan.name,
             "grain": plan.grain,
             "unpacked_at": since.astimezone(UTC).isoformat(),
             "tables": {config.pipeline_id: [asdict(m) for m in plan.members]},
         }
+        for key in ("controls", "acknowledged_by"):
+            if earlier.get(key):
+                manifest[key] = earlier[key]
         rows, summary = reconcile(
             spark,
             catalog,
@@ -1971,21 +3032,37 @@ def finish_backfill(
             failed.append(f"{plan.name}: {summary['error_message']}")
         target = plan.path
         if plan.path.parent != root / folder / plan.grain:
-            target = _aside(config, folder, plan.grain, plan.path.name)
-            _move(plan.path, target)
-        if folder == UNPACKED_FOLDER:
+            # the zip and what came with it move together, in either direction
+            target = _move_package(config, plan.path, folder, plan.grain)
+        if folder == ARCHIVE_FOLDER:
+            if "controls" not in manifest:
+                # a corrected zip came with no record: keep its control files beside it now
+                saved = _save_controls([config], target, plan.grain)
+                if saved:
+                    manifest["controls"] = [s.name for s in saved]
             _write_json(manifest_path(target), manifest)
-        if plan.stale:
-            summary["error_message"] += (
-                f"; {len(plan.stale)} earlier file(s) no longer in the zip taken out"
-            )
-        summary.update(
-            src_object=str(target), src_file_path=str(target), update_id=f"{ZIP_UPDATE}{update_id}"
-        )
+        summary.update(src_object=str(target), src_file_path=str(target), load_kind="backfill")
         for row in rows:
             row["load_kind"] = "backfill"
-        written.extend([*rows, summary])
-    write_rows(spark, catalog, written)
+            row["src_object"] = str(target)
+        # the backfill wrote each file's row as it loaded it, before the zip's manifest was settled,
+        # so a file that loaded and reconciled gets which zip and what its control said now. Only those
+        # columns are filled; its status and counts stay as written
+        complete_files(spark, catalog, [r for r in rows if r.get("status") != "FAILED"])
+        # the zip's row was written when it was taken again; only a failure changes it, or files taken
+        # out because the corrected zip no longer holds them
+        if summary["status"] == "FAILED" or plan.stale:
+            message = f"{EXTRACTED}{len(plan.members)} file(s) again into "
+            message += f"{Path(config.path.rstrip('/')) / plan.grain}"
+            if summary["status"] == "FAILED":
+                message = _failed_message(message, summary["error_message"])
+            if plan.stale:
+                message += f"; {len(plan.stale)} earlier file(s) no longer in the zip taken out"
+            summary["error_message"] = message
+            written.extend(r for r in rows if r.get("status") == "FAILED")
+            written.append(summary)
+            update_failed_files(spark, catalog, [r for r in rows if r.get("status") == "FAILED"])
+            update_failed_zip(spark, catalog, _as_parent(summary), str(plan.path))
     return failed
 
 

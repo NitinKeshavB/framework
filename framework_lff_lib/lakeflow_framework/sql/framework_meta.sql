@@ -362,7 +362,8 @@ CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.ledger_detail (
   recon_count BIGINT,
   recon_sum DECIMAL(38,9),
   recon_actual_count BIGINT,
-  recon_actual_sum DECIMAL(38,9)
+  recon_actual_sum DECIMAL(38,9),
+  sum_breakdown STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), unparsable: BIGINT>
 )
 CLUSTER BY (update_id, dataflow, recorded_at)
 TBLPROPERTIES (
@@ -381,6 +382,7 @@ ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_count BIGIN
 ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_sum DECIMAL(38,9) AFTER recon_count;
 ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_actual_count BIGINT AFTER recon_sum;
 ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_actual_sum DECIMAL(38,9) AFTER recon_actual_count;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN sum_breakdown STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), unparsable: BIGINT> AFTER recon_actual_sum;
 
 CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.ledger_detail_archive (
   update_id STRING NOT NULL,
@@ -409,6 +411,7 @@ CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.ledger_detail_archive (
   recon_sum DECIMAL(38,9),
   recon_actual_count BIGINT,
   recon_actual_sum DECIMAL(38,9),
+  sum_breakdown STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), unparsable: BIGINT>,
   archived_at TIMESTAMP NOT NULL,
   archive_quarter STRING NOT NULL
 )
@@ -424,6 +427,7 @@ ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_cou
 ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_sum DECIMAL(38,9) AFTER recon_count;
 ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_actual_count BIGINT AFTER recon_sum;
 ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_actual_sum DECIMAL(38,9) AFTER recon_actual_count;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN sum_breakdown STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), unparsable: BIGINT> AFTER recon_actual_sum;
 
 CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.job_runs_archive (
   job_name STRING NOT NULL,
@@ -1149,11 +1153,17 @@ SELECT
   l.load_date,
   l.ended_at,
   l.recorded_at,
-  l.batch_id,
-  l.job_run_id,
-  l.update_pipeline_uuid,
-  l.source_kind,
-  l.run_as,
+  coalesce(l.batch_id, '') AS batch_id,
+  coalesce(
+    nullif(l.job_run_id, ''),
+    CASE WHEN l.update_id RLIKE '^zip-backfill-[0-9]+$' THEN substr(l.update_id, 14) END,
+    CASE WHEN l.update_id LIKE 'zip-%' THEN substr(l.update_id, 5) END,
+    CASE WHEN l.update_id RLIKE '^backfill-[0-9]+$' THEN substr(l.update_id, 10) END,
+    ''
+  ) AS job_run_id,
+  coalesce(l.update_pipeline_uuid, '') AS update_pipeline_uuid,
+  coalesce(l.source_kind, '') AS source_kind,
+  coalesce(l.run_as, '') AS run_as,
   l.target_table,
   l.rows_read,
   l.rows_inserted,
@@ -1180,8 +1190,13 @@ LEFT JOIN name_by_job by_job ON by_job.job_name = l.job_name;
 -- v_ledger was v_loads: a workspace deployed before the rename still has the old view.
 DROP VIEW IF EXISTS ${catalog}.framework_meta.v_loads;
 
+-- job_run_id and pipeline_update_id say which job run and which pipeline update a row belongs to,
+-- the same way for every kind of row. A zip task writes its rows under zip-<job run id> before any
+-- pipeline update exists, so a zip's own row takes the pipeline update of the files loaded from it
+-- (they name the zip in src_object). A row with no pipeline update says so with a NULL.
 CREATE OR REPLACE VIEW ${catalog}.framework_meta.v_ledger_detail AS
-SELECT
+WITH latest AS (
+  SELECT
   update_id,
   dataflow,
   recorded_at,
@@ -1192,28 +1207,63 @@ SELECT
   layer,
   load_kind,
   target_table,
-  src_object,
+  coalesce(src_object, '') AS src_object,
   src_file_path,
   src_file_name,
-  rows_read,
-  rows_inserted,
-  rows_quarantined,
-  rows_dropped,
-  failed_rules,
-  blocking_rules,
-  error_message,
-  recon_where,
-  recon_source,
-  recon_count,
-  recon_sum,
-  recon_actual_count,
-  recon_actual_sum
-FROM ${catalog}.framework_meta.ledger_detail
-QUALIFY row_number() OVER (
-  PARTITION BY job_name, layer, update_id, dataflow, detail_kind,
-    coalesce(src_file_path, ''), coalesce(src_object, '')
-  ORDER BY recorded_at DESC
-) = 1;
+  coalesce(rows_read, 0) AS rows_read,
+  coalesce(rows_inserted, 0) AS rows_inserted,
+  coalesce(rows_quarantined, 0) AS rows_quarantined,
+  coalesce(rows_dropped, 0) AS rows_dropped,
+  coalesce(failed_rules, '') AS failed_rules,
+  coalesce(blocking_rules, '') AS blocking_rules,
+  coalesce(error_message, '') AS error_message,
+  coalesce(recon_where, 'none') AS recon_where,
+  coalesce(recon_source, '') AS recon_source,
+  coalesce(recon_count, 0) AS recon_count,
+  CAST(coalesce(recon_sum, 0) AS DECIMAL(38,5)) AS recon_sum,
+  coalesce(recon_actual_count, 0) AS recon_actual_count,
+  CAST(coalesce(recon_actual_sum, 0) AS DECIMAL(38,5)) AS recon_actual_sum,
+  named_struct(
+    'loaded', CAST(coalesce(sum_breakdown.loaded, 0) AS DECIMAL(38,5)),
+    'quarantined', CAST(coalesce(sum_breakdown.quarantined, 0) AS DECIMAL(38,5)),
+    'dropped', CAST(coalesce(sum_breakdown.dropped, 0) AS DECIMAL(38,5)),
+    'unparsable', coalesce(sum_breakdown.unparsable, 0)
+  ) AS sum_breakdown
+  FROM ${catalog}.framework_meta.ledger_detail
+  QUALIFY row_number() OVER (
+    PARTITION BY job_name, layer, update_id, dataflow, detail_kind,
+      coalesce(src_file_path, ''), coalesce(src_object, '')
+    ORDER BY recorded_at DESC
+  ) = 1
+), run AS (
+  SELECT job_name, layer, update_id, dataflow, max_by(job_run_id, recorded_at) AS job_run_id
+  FROM ${catalog}.framework_meta.load_ledger
+  WHERE nullif(job_run_id, '') IS NOT NULL
+  GROUP BY job_name, layer, update_id, dataflow
+), loaded AS (
+  SELECT dataflow, src_object, max(update_id) AS update_id
+  FROM latest
+  WHERE src_object IS NOT NULL AND update_id NOT LIKE 'zip-%' AND update_id NOT LIKE 'backfill-%'
+  GROUP BY dataflow, src_object
+)
+SELECT
+  d.*,
+  coalesce(
+    r.job_run_id,
+    CASE WHEN d.update_id RLIKE '^zip-backfill-[0-9]+$' THEN substr(d.update_id, 14) END,
+    CASE WHEN d.update_id LIKE 'zip-%' THEN substr(d.update_id, 5) END,
+    CASE WHEN d.update_id RLIKE '^backfill-[0-9]+$' THEN substr(d.update_id, 10) END,
+    ''
+  ) AS job_run_id,
+  CASE
+    WHEN d.update_id NOT LIKE 'zip-%' AND d.update_id NOT LIKE 'backfill-%' THEN d.update_id
+    ELSE coalesce(c.update_id, '')
+  END AS pipeline_update_id
+FROM latest d
+LEFT JOIN run r
+  ON r.job_name = d.job_name AND r.layer = d.layer
+ AND r.update_id = d.update_id AND r.dataflow = d.dataflow
+LEFT JOIN loaded c ON c.dataflow = d.dataflow AND c.src_object = d.src_file_path;
 
 CREATE OR REPLACE VIEW ${catalog}.framework_meta.v_load_failures AS
 SELECT

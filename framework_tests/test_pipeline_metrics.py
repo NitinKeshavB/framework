@@ -371,7 +371,7 @@ def test_ledger_records_match_the_ledger_columns_with_zeros_not_nulls() -> None:
     assert (first["rows_read"], first["rows_inserted"], first["rows_quarantined"]) == (5, 5, 0)
     assert (first["rows_updated"], first["rows_deleted"]) == (0, 0)
     assert (first["files_read"], first["files_failed"]) == (0, 0)
-    assert first["job_run_id"] is None  # not known inside the pipeline; the job views join on time
+    assert first["job_run_id"] == ""  # not known inside the pipeline; the job views join on time
     assert first["recorded_at"] == at
     assert "rows_read BIGINT" in LEDGER_SCHEMA and "recorded_at TIMESTAMP" in LEDGER_SCHEMA
 
@@ -517,7 +517,7 @@ def test_the_pipeline_installs_a_recorder_for_every_table_in_the_delivery() -> N
     # The ledger keeps the _batch_id the bronze rows of this run carry, beside the update id.
     assert loaded_row["batch_id"] == broken_row["batch_id"] == batch_id()
     assert (loaded_row["rows_read"], loaded_row["rows_inserted"]) == (20, 18)
-    assert (loaded_row["rows_quarantined"], loaded_row["failure_reason"]) == (2, None)
+    assert (loaded_row["rows_quarantined"], loaded_row["failure_reason"]) == (2, "")
     assert broken_row["dataflow"] == "abs_broken" and broken_row["target_status"] == "FAILED"
     assert broken_row["failure_reason"] == "failed to register: ValueError: bad rule"
     assert broken_row["rows_read"] == broken_row["rows_inserted"] == 0

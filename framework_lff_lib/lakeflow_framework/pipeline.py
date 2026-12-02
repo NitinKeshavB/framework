@@ -629,7 +629,19 @@ def quarantine_frame(frame: Any, config: PipelineConfig, internal: str) -> Any:
 
     if not hasattr(frame, "selectExpr"):
         return frame
-    frame = frame.selectExpr(f"* EXCEPT ({internal})", f"{DQ_COLUMN} AS failed_rules")
+    # A schema check that only warns (``new_columns`` under rescue) never sent a row here, so it is
+    # not named as a reason: the rule that did is. The warning stays in ledger_detail.
+    noted = [
+        rule.name
+        for rule in compile_rules(config)
+        if rule.origin == "schema" and rule.action == "warn"
+    ]
+    reasons = (
+        f"filter({DQ_COLUMN}, rule -> rule NOT IN ({', '.join(repr(n) for n in noted)}))"
+        if noted
+        else DQ_COLUMN
+    )
+    frame = frame.selectExpr(f"* EXCEPT ({internal})", f"{reasons} AS failed_rules")
     sequence, type_name = config.watermark_column, config.sequence_type
     if not sequence or not type_name or not hasattr(frame, "columns"):
         return frame
@@ -768,6 +780,15 @@ def _rescued_keys(column: str) -> str:
     )
 
 
+def recon_sum_column(config: PipelineConfig) -> str | None:
+    """The column a file's rows are added up in, when the table's control gives a sum to check."""
+
+    zipped = config.zip
+    if zipped is None or zipped.control.sum is None:
+        return None
+    return zipped.control.sum_column
+
+
 def files_sql(
     staged: str,
     blocking: list[str],
@@ -775,8 +796,13 @@ def files_sql(
     this_run: bool = True,
     quarantine: bool = True,
     rescued: bool = False,
+    sum_column: str | None = None,
 ) -> str:
     """One row per file: counts and status, from the staged rows.
+
+    With ``sum_column`` (the control's sum column) the file's rows are also added up by what became of
+    them: loaded, quarantined, dropped (a blocked file's good rows too), and how many values were not
+    numbers. A dropped row is kept nowhere, so this is the only place its amount is known.
 
     A file with a row that broke a ``fail`` rule is ``FAILED``: none of its rows load (``rows_loaded``
     is 0, its good rows are ``rows_blocked``) and its bad rows are in quarantine. The run is found by
@@ -804,8 +830,26 @@ def files_sql(
     keys = _rescued_keys("_rescued_data") if rescued else "''"
     kept_bad = "('fail', 'quarantine')" if quarantine else "('quarantine')"
     lost_bad = "('drop')" if quarantine else "('drop', 'fail')"
+    if sum_column:
+        value = f"try_cast(`{sum_column}` AS DECIMAL(38,9))"
+        failing = f"count_if({DQ_RESULT} = 'fail') > 0"
+        sums = (
+            f"CASE WHEN {failing} THEN CAST(0 AS DECIMAL(38,9)) ELSE "
+            f"coalesce(sum(CASE WHEN {DQ_RESULT} = 'pass' THEN {value} END), 0) END AS sum_loaded, "
+            f"coalesce(sum(CASE WHEN {DQ_RESULT} IN {kept_bad} THEN {value} END), 0) "
+            "AS sum_quarantined, "
+            f"coalesce(sum(CASE WHEN {DQ_RESULT} IN {lost_bad} THEN {value} END), 0) "
+            "AS sum_dropped, "
+            f"CASE WHEN {failing} THEN coalesce(sum(CASE WHEN {DQ_RESULT} = 'pass' THEN {value} END), 0) "
+            "ELSE CAST(0 AS DECIMAL(38,9)) END AS sum_blocked, "
+            f"count_if(`{sum_column}` IS NOT NULL AND trim(CAST(`{sum_column}` AS STRING)) <> '' "
+            f"AND {value} IS NULL) AS sum_unparsable, "
+        )
+    else:
+        sums = ""
     return (
         f"SELECT {SRC_FILE_PATH}, {SRC_FILE_NAME}, {BATCH_ID}, "
+        f"{sums}"
         "count(*) AS rows_read, "
         f"CASE WHEN count_if({DQ_RESULT} = 'fail') > 0 THEN 0 "
         f"ELSE count_if({DQ_RESULT} = 'pass') END AS rows_loaded, "
@@ -827,8 +871,33 @@ def files_sql(
     )
 
 
+# Delta keeps statistics on the first 32 columns only, and liquid clustering refuses a column that
+# has none (DELTA_CLUSTERING_COLUMN_MISSING_STATS). The load time that every table clusters on is
+# written after the declared columns and a few audit columns, so a table of about 20 columns or more
+# would fail on its first write unless the statistics reach it.
+DELTA_STATS_COLUMNS = 32
+AUDIT_COLUMN_ROOM = 12
+
+
+def stats_columns(config: PipelineConfig) -> str | None:
+    """``delta.dataSkippingNumIndexedCols`` for a table wide enough that its clustering columns fall
+    past the first 32, or none when Delta's default already reaches them."""
+
+    width = len(config.columns) + AUDIT_COLUMN_ROOM
+    return str(width) if width > DELTA_STATS_COLUMNS else None
+
+
 def _table_options(config: PipelineConfig, layer: str) -> dict[str, Any]:
     """Comment, properties, and clustering for a table the pipeline publishes."""
+
+    options = _table_base(config, layer)
+    wide = stats_columns(config)
+    if wide and "cluster_by" in options:
+        options["table_properties"]["delta.dataSkippingNumIndexedCols"] = wide
+    return options
+
+
+def _table_base(config: PipelineConfig, layer: str) -> dict[str, Any]:
 
     tags = config.tags.get(layer) or config.tags.get("bronze")
     classification = tags.classification if tags else ""
@@ -1065,6 +1134,7 @@ def _register(graph: Graph, pipelines: Any, spark: Any, config: PipelineConfig) 
                     files_dataset.detail["blocking"],
                     quarantine=config.has_quarantine,
                     rescued=keeps_rescued(config),
+                    sum_column=recon_sum_column(config),
                 )
             )
 

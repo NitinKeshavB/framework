@@ -4,7 +4,7 @@ Usage: unpack_zips.py --catalog <catalog> --run-id <job run id> <pipeline_id> [<
 
 Runs before refresh_pipeline in a generated job whose tables receive zips. Each zip a table's
 ``zip.glob`` matches in ``<volume>/<zip.folder>/`` is extracted into ``<raw_path>/<grain>/`` and
-moved to ``<volume>/_unpacked/<grain>/``, or moved to ``<volume>/_failed/<grain>/`` when it cannot
+moved to ``<volume>/_archive/<grain>/``, or moved to ``<volume>/_failed/<grain>/`` when it cannot
 be taken. Every zip gets a ledger_detail row. When zips failed and none was taken the task fails,
 so the pipeline does not run; otherwise reconcile_zips fails the job after the pipeline.
 """

@@ -108,7 +108,7 @@ def test_an_update_with_no_ledger_row_is_replayed_and_written() -> None:
     )
     # The same numbers the hook would have written for these events.
     assert (row["rows_read"], row["rows_inserted"], row["rows_quarantined"]) == (100, 90, 10)
-    assert row["target_status"] == "COMPLETED" and row["failure_reason"] is None
+    assert row["target_status"] == "COMPLETED" and row["failure_reason"] == ""
     assert row["batch_id"] == "batch-1"
     assert "aal_dev_fdh.framework_meta.load_metric" not in spark.saved
     # Only the pipeline's own event log was read, and only the last week of it.
@@ -141,7 +141,7 @@ def test_the_batch_id_is_left_empty_when_it_cannot_be_told_apart() -> None:
     for batches in ((), ("a", "b")):
         spark = Spark(batches=batches)
         assert catch_up_loads(spark, "aal_dev_fdh") == 1
-        assert _ledger(spark)[0]["batch_id"] is None
+        assert _ledger(spark)[0]["batch_id"] == ""
 
 
 def test_a_job_with_nothing_registered_and_an_unsafe_id_are_skipped() -> None:

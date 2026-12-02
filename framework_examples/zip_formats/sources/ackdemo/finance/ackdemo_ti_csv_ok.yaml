@@ -4,7 +4,7 @@
 #   inbound/TI_20261101060000AU.csv.OK
 #
 # inbound (instead of zip) moves the file into <raw_path>/<grain>/TI_20261101060000AU.csv: a
-# rename, no copy. The .OK moves to _unpacked/<grain>/ and the ledger row says "acknowledged by".
+# rename, no copy. The .OK moves to _archive/<grain>/ and the ledger row says "acknowledged by".
 pipeline_id: ackdemo_ti_csv_ok              # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
 domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
 data_domain: ack_examples                   # REQUIRED. Identifier

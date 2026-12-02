@@ -40,6 +40,7 @@ VALUE_SETS = {
     "control where": config.CONTROL_WHERE,
     "control next_run": config.NEXT_RUN,
     "control line": config.CONTROL_LINES,
+    "acknowledge of": config.ACK_OF,
     "grain": tuple(config.GRAIN_FORMAT),
 }
 KEY_SETS = {
@@ -47,6 +48,7 @@ KEY_SETS = {
     "database source keys": config._DATABASE_ONLY_KEYS,
     "zip keys": config._ZIP_KEYS,
     "control keys": config._CONTROL_KEYS,
+    "acknowledge keys": config._ACK_KEYS,
     "source.yaml keys": SOURCE_YAML_KEYS,
 }
 
@@ -86,7 +88,8 @@ def test_every_load_method_belongs_to_a_kind_the_guide_names():
 
 
 @pytest.mark.parametrize(
-    "label", ["file source keys", "database source keys", "zip keys", "control keys"]
+    "label",
+    ["file source keys", "database source keys", "zip keys", "control keys", "acknowledge keys"],
 )
 def test_the_json_schema_has_every_option(label: str):
     known = _property_names(SCHEMA)

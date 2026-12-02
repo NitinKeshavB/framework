@@ -27,6 +27,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from lakeflow_framework.config import BATCH_ID, INGEST_TIMESTAMP, SRC_FILE_NAME, SRC_FILE_PATH
@@ -488,6 +489,23 @@ def metric_records(rows: list[dict[str, Any]], recorded_at: datetime) -> list[tu
     return []
 
 
+_RUN_AS: dict[int, str] = {}
+
+
+def effective_run_as(spark: Any) -> str:
+    """Who this process runs as (the deployer, or the service principal), for a ledger row whose source
+    names no ``run_as``. Empty when it cannot be asked, and asked once."""
+
+    key = id(spark)
+    if key not in _RUN_AS:
+        try:
+            value = spark.sql("SELECT current_user() AS me").collect()[0][0]
+            _RUN_AS[key] = value if isinstance(value, str) else ""
+        except Exception:
+            _RUN_AS[key] = ""
+    return _RUN_AS[key]
+
+
 LEDGER_DETAIL = "ledger_detail"
 FILE_LEDGER = LEDGER_DETAIL  # alias for older call sites / tests mid-refactor
 DETAIL_COLUMNS = (
@@ -511,18 +529,99 @@ DETAIL_COLUMNS = (
     "failed_rules",
     "blocking_rules",
     "error_message",
+    # A file taken from a zip or delivery: what its control said, and what the load found. Empty
+    # for every other file. Written with the row, so a load that reconciles needs no row after it.
+    "recon_where",
+    "recon_source",
+    "recon_count",
+    "recon_sum",
+    "recon_actual_count",
+    "recon_actual_sum",
+    # What the file's rows added up to in the control's sum column, by what became of them: loaded,
+    # quarantined or dropped (a dropped row is kept nowhere, so only the load can say). And how many
+    # of its values were not numbers. All zero for a file with no sum to check.
+    "sum_breakdown",
 )
-_DETAIL_NUMBERS = frozenset({"rows_read", "rows_inserted", "rows_quarantined", "rows_dropped"})
+RECON_COLUMNS = DETAIL_COLUMNS[-7:-1]
+SUM_BREAKDOWN_TYPE = (
+    "STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), "
+    "unparsable: BIGINT>"
+)
+_DETAIL_NUMBERS = frozenset(
+    {
+        "rows_read",
+        "rows_inserted",
+        "rows_quarantined",
+        "rows_dropped",
+        "recon_count",
+        "recon_actual_count",
+    }
+)
+_DETAIL_SUMS = frozenset({"recon_sum", "recon_actual_sum"})
 
 
 def _detail_type(column: str) -> str:
     if column in _DETAIL_NUMBERS:
         return "BIGINT"
+    if column in _DETAIL_SUMS:
+        return "DECIMAL(38,9)"
+    if column == "sum_breakdown":
+        return SUM_BREAKDOWN_TYPE
     if column == "recorded_at":
         return "TIMESTAMP"
     if column == "load_date":
         return "DATE"
     return "STRING"
+
+
+def breakdown_tuple(value: Any) -> tuple[Decimal, Decimal, Decimal, int]:
+    """What a file's rows added up to by outcome, as the ``sum_breakdown`` struct takes it: loaded,
+    quarantined, dropped, and how many values were not numbers. From a dict or a read-back row; zeros
+    when there is none."""
+
+    data: dict[str, Any] = {}
+    if value is not None:
+        data = value.asDict() if hasattr(value, "asDict") else dict(value)
+    zero = Decimal(0).quantize(Decimal("0.000000001"))
+    return (
+        _recon_sum(data.get("loaded")) or zero,
+        _recon_sum(data.get("quarantined")) or zero,
+        _recon_sum(data.get("dropped")) or zero,
+        int(data.get("unparsable") or 0),
+    )
+
+
+def item_breakdown(item: dict[str, Any]) -> dict[str, Any] | None:
+    """The ``sum_breakdown`` of a file the load counted, or None when it added nothing up."""
+
+    keys = ("sum_loaded", "sum_quarantined", "sum_dropped", "sum_unparsable")
+    if all(item.get(key) is None for key in keys):
+        return item.get("sum_breakdown")
+    return {
+        "loaded": item.get("sum_loaded"),
+        "quarantined": item.get("sum_quarantined"),
+        "dropped": item.get("sum_dropped"),
+        "unparsable": item.get("sum_unparsable"),
+    }
+
+
+def detail_value(column: str, value: Any) -> Any:
+    """A ledger_detail value that is never NULL: what is not known is 0 for a number, ``none`` for
+    ``recon_where`` (no control or recon line was declared) and empty text for any other text."""
+
+    if column == "sum_breakdown":
+        return breakdown_tuple(value)
+    if value is not None:
+        return value
+    if column in _DETAIL_NUMBERS:
+        return 0
+    if column in _DETAIL_SUMS:
+        return Decimal(0).quantize(Decimal("0.000000001"))
+    if column == "recon_where":
+        return "none"
+    if _detail_type(column) == "STRING":
+        return ""
+    return value
 
 
 DETAIL_SCHEMA = ", ".join(f"{column} {_detail_type(column)}" for column in DETAIL_COLUMNS)
@@ -564,36 +663,61 @@ def ledger_records(rows: list[dict[str, Any]], recorded_at: datetime) -> list[tu
             }:
                 values.append(int(row.get(column) or 0))
             else:
-                values.append(row.get(column))
+                value = row.get(column)
+                if value is None and _COLUMN_TYPES.get(column, "STRING") == "STRING":
+                    value = ""  # never NULL: empty says there is nothing to say
+                values.append(value)
         out.append(tuple(values))
     return out
+
+
+def _recon_count(value: Any) -> int | None:
+    return int(value) if value is not None else None
+
+
+def _recon_sum(value: Any) -> Decimal | None:
+    return Decimal(str(value)).quantize(Decimal("0.000000001")) if value is not None else None
 
 
 def file_records(rows: list[dict[str, Any]], recorded_at: datetime) -> list[tuple]:
     """One tuple per detail row (file or input) of each ledger row, in ``DETAIL_SCHEMA`` order."""
 
     return [
-        (
-            row["update_id"],
-            row["dataflow"],
-            recorded_at,
-            item.get("detail_kind") or "file",
-            item["status"],
-            _load_date(row.get("started_at") or recorded_at),
-            row["job_name"],
-            row["layer"],
-            item.get("load_kind") or row.get("load_kind") or "regular",
-            row["target_table"],
-            item.get("src_object"),
-            item.get("src_file_path"),
-            item.get("src_file_name"),
-            int(item.get("rows_read") or 0),
-            int(item.get("rows_inserted") or item.get("rows_loaded") or 0),
-            int(item.get("rows_quarantined") or 0),
-            int(item.get("rows_dropped") or 0) + int(item.get("rows_blocked") or 0),
-            item.get("failed_rules") or "",
-            item.get("blocking_rules") or "",
-            item.get("error_message"),
+        tuple(
+            detail_value(c, v)
+            for c, v in zip(
+                DETAIL_COLUMNS,
+                (
+                    row["update_id"],
+                    row["dataflow"],
+                    recorded_at,
+                    item.get("detail_kind") or "file",
+                    item["status"],
+                    _load_date(row.get("started_at") or recorded_at),
+                    row["job_name"],
+                    row["layer"],
+                    item.get("load_kind") or row.get("load_kind") or "regular",
+                    row["target_table"],
+                    item.get("src_object"),
+                    item.get("src_file_path"),
+                    item.get("src_file_name"),
+                    int(item.get("rows_read") or 0),
+                    int(item.get("rows_inserted") or item.get("rows_loaded") or 0),
+                    int(item.get("rows_quarantined") or 0),
+                    int(item.get("rows_dropped") or 0) + int(item.get("rows_blocked") or 0),
+                    item.get("failed_rules") or "",
+                    item.get("blocking_rules") or "",
+                    item.get("error_message"),
+                    item.get("recon_where"),
+                    item.get("recon_source"),
+                    _recon_count(item.get("recon_count")),
+                    _recon_sum(item.get("recon_sum")),
+                    _recon_count(item.get("recon_actual_count")),
+                    _recon_sum(item.get("recon_actual_sum")),
+                    item_breakdown(item),
+                ),
+                strict=True,
+            )
         )
         for row in rows
         for item in row.get("_files") or []
@@ -690,9 +814,20 @@ def read_files_table(spark: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
                 "blocking_rules": data.get("blocking_rules") or "",
                 "rows_warned": int(data.get("rows_warned") or 0),
                 "rescued_keys": data.get("rescued_keys") or "",
+                "sum_loaded": data.get("sum_loaded"),
+                "sum_quarantined": data.get("sum_quarantined"),
+                # a blocked file's good rows were read and kept nowhere: dropped, with their sum
+                "sum_dropped": _plus(data.get("sum_dropped"), data.get("sum_blocked")),
+                "sum_unparsable": int(data.get("sum_unparsable") or 0),
             }
         )
     return files
+
+
+def _plus(first: Any, second: Any) -> Decimal | None:
+    if first is None and second is None:
+        return None
+    return Decimal(str(first or 0)) + Decimal(str(second or 0))
 
 
 def _has_rescued_column(spark: Any, row: dict[str, Any]) -> bool:
@@ -1223,6 +1358,8 @@ def write_rows(
             if replay and "_files" not in row:
                 ask(row)  # a replay has no deadline, and asks only for what is not recorded
         for row in fresh:
+            if not row.get("run_as"):
+                row["run_as"] = effective_run_as(spark)
             if replay and not keep_kind and row.get("load_kind") != "backfill":
                 row["load_kind"] = "catchup"
             if "_files" in row:
@@ -1250,6 +1387,16 @@ def write_rows(
                         "load metrics: could not tell if %s reloaded files", row["dataflow"]
                     )
             add_drift_file(row)
+            try:
+                # a file taken from a zip says which zip, and what its control said
+                from lakeflow_framework.zip_ingest import describe_zip_files
+
+                describe_zip_files(row["dataflow"], row.get("_files") or [])
+            except Exception:
+                log.exception(
+                    "load metrics: could not tell which zip the files of %s came from",
+                    row["dataflow"],
+                )
             try:
                 apply_arrivals(
                     row,

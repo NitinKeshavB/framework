@@ -260,10 +260,26 @@ def park_failed_files(spark: Any, catalog: str, pipeline_ids: list[str]) -> dict
         except Exception:
             log.warning("%s: could not read the per-file table; using the ledger only", pipeline_id)
         paths = list(dict.fromkeys(str(row["src_file_path"]) for row in found))
-        moved[pipeline_id] = [
-            str(target) for path in paths if (target := move_failed(config.path, path)) is not None
-        ]
+        moved[pipeline_id] = []
+        for path in paths:
+            target = move_failed(config.path, path)
+            if target is None:
+                continue
+            moved[pipeline_id].append(str(target))
+            _park_delivery(config, path)
     return moved
+
+
+def _park_delivery(config: Any, path: str) -> None:
+    """When the blocked file came out of a zip, the zip goes to ``_failed`` with it, with its control
+    file and acknowledgements, so the folder holds the file and what it is checked against."""
+
+    from lakeflow_framework.zip_ingest import park_delivery_of
+
+    try:
+        park_delivery_of(config, path)
+    except Exception:  # parking the file is the job; its companions must never stop it
+        log.exception("could not move the delivery of %s to %s", path, FAILED_FOLDER)
 
 
 def read_by_pipeline(spark: Any, catalog: str, pipeline_id: str, paths: list[str]) -> set[str]:

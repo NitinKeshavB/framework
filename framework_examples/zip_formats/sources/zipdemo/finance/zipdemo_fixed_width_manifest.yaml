@@ -12,7 +12,7 @@ data:                                       # REQUIRED. classification is requir
   classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
 source:
-  raw_path: fixed_width_manifest/           # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  raw_path: fixed_width_manifest/           # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<member>
   format: fixed_width                       # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   fixed_columns:                            # REQUIRED for fixed_width. Each: name, start (from 1), length
     - {name: record_id, start: 1, length: 6}

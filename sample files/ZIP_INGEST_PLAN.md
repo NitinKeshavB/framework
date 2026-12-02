@@ -6,13 +6,13 @@ todos:
     content: Widen schema evolution, quarantine, and load type so text, fixed width, delimited, json, parquet, avro, and excel use the same engines as csv
     status: pending
   - id: extract
-    content: Unpack into a schedule date folder under raw_path and _unpacked; zip name stays in the member file name; never overwrite a path already there
+    content: Unpack into a schedule date folder under raw_path and _archive; zip name stays in the member file name; never overwrite a path already there
     status: pending
   - id: recon
     content: Pair a data file to its recon file by pattern, fail immediately when a declared ctl is missing, and honor next_run hold or proceed
     status: pending
   - id: reprocess
-    content: Backfill a zip from _unpacked or _failed in its original date folder through the existing modes, and delete that file's earlier bronze and quarantine rows before the new rows stay
+    content: Backfill a zip from _archive or _failed in its original date folder through the existing modes, and delete that file's earlier bronze and quarantine rows before the new rows stay
     status: pending
   - id: read-once
     content: Keep the pipeline checkpoint and lexical date folders so a successful file is not listed or read again; limit the regular-run volume walk to the current grain
@@ -98,7 +98,7 @@ Backfill keeps its five modes (`files`, `dates`, `failed`, `rescue`, `full_refre
 
 ## Read once, and keep the reads and writes narrow
 
-A file that loaded successfully stays at `<raw_path>/<grain>/<zip>__<member>`. The pipeline checkpoint is what stops the next refresh from reading it. `allowOverwrites` stays false. The checkpoint stays owned by the pipeline. A successful member is not moved to a new path, because a new path would look unread.
+A file that loaded successfully stays at `<raw_path>/<grain>/<member>`. The pipeline checkpoint is what stops the next refresh from reading it. `allowOverwrites` stays false. The checkpoint stays owned by the pipeline. A successful member is not moved to a new path, because a new path would look unread.
 
 The grain name is a zero-padded time (`20261101`, `202611011805`, `202611`), so it sorts in the order the files were processed. Auto Loader's incremental listing then moves forward. Older grains are not listed again on a regular run. Nothing in this build turns that listing off or points a new checkpoint at the parent folder.
 
@@ -122,11 +122,11 @@ The date folder is the run clock in UTC, the same timezone the job schedule alre
 
 That folder is the processed date. It is part of the member path and part of the archive path:
 
-- Members: `<raw_path>/<grain>/<zip file name>__<member file name>`
-- Success archive: `<volume>/_unpacked/<grain>/<zip file name>`
+- Members: `<raw_path>/<grain>/<member file name>`
+- Success archive: `<volume>/_archive/<grain>/<zip file name>`
 - Failed or corrupt archive: `<volume>/_failed/<grain>/<zip file name>`
 
-Example, daily job on 2026-11-01: `cm_files_20261101.zip` holding `cm_20261101.csv` lands as `<raw_path>/20261101/cm_files_20261101.zip__cm_20261101.csv`, and the zip moves to `_unpacked/20261101/cm_files_20261101.zip`. The same zip on an intraday job at 18:05 lands under `202611011805` in both places. Bronze `_src_file_name` still shows the archive, because the zip name is in the file name. `allowOverwrites` stays false.
+Example, daily job on 2026-11-01: `cm_files_20261101.zip` holding `cm_20261101.csv` lands as `<raw_path>/20261101/cm_files_20261101.zip__cm_20261101.csv`, and the zip moves to `_archive/20261101/cm_files_20261101.zip`. The same zip on an intraday job at 18:05 lands under `202611011805` in both places. Bronze `_src_file_name` still shows the archive, because the zip name is in the file name. `allowOverwrites` stays false.
 
 Each arrival is extracted once. A second scheduled run looks only in `inbound/`. The zip is no longer there, so it is not extracted again. A path that already exists under that grain is not overwritten and is not loaded again. The new copy is recorded `FAILED` with `error_message` `already processed: <path>` and moved to `_failed/<grain>/` with a timestamp suffix, so both copies stay on the volume and both have a ledger row.
 
@@ -146,14 +146,14 @@ A corrupt, truncated, encrypted, or nested zip is that archive only. It is recor
 
 - `file`: `control.file_glob` is the ctl name pattern (`cm_*.ctl`, `*.recon`). The ctl is read as a delimited file with a header. `control.count` is the header name of the row count. `control.sum` is optional: the header name in the ctl, and the bronze column to add. The data members are not stripped.
 - Pairing is by pattern, not by one exact name. `control.pair` is the token both names share, so `cm_{token}.csv` attaches to `cm_{token}.ctl` and to no other ctl. Inside the ctl, `control.file_column` may itself be a pattern; a row attaches to the data file whose name matches it. A data file that matches no ctl row, or a ctl that matches no data file, is not loaded.
-- `inline`: `control.line` is `first` or `last`. That line is taken off the data file before it is written into `raw_path/<grain>/`, and kept under `_unpacked/<grain>/` next to the archive. `control.count` and optional `control.sum` name the field on that line (a header name when the line has names, otherwise the field number the spec gives). The rest of the file is the data.
+- `inline`: `control.line` is `first` or `last`. That line is taken off the data file before it is written into `raw_path/<grain>/`, and kept under `_archive/<grain>/` next to the archive. `control.count` and optional `control.sum` name the field on that line (a header name when the line has names, otherwise the field number the spec gives). The rest of the file is the data.
 - `none`: nothing is stripped and nothing is compared except the count the load already writes to `ledger_detail`.
 
 A sum uses the bronze column's type (integer, decimal, or double). A ctl with no header, a missing named column, or an inline line that is not where the spec said, fails that zip's recon. The ctl itself never reaches bronze.
 
 ## A declared recon file that is not there
 
-When `control.where` is `file` and the zip has no member matching `control.file_glob` for a data file, that load fails before the pipeline. The data file is not written into `raw_path`, so nothing from that zip is read into bronze. The zip stays out of `_unpacked` and is moved to `_failed/<grain>/`, where a corrected copy can be resubmitted. `ledger_detail` gets a `FAILED` row with `recon_where=file`, `recon_source` set to the pattern that missed, counts 0, and `error_message` `recon file missing: <pattern>`.
+When `control.where` is `file` and the zip has no member matching `control.file_glob` for a data file, that load fails before the pipeline. The data file is not written into `raw_path`, so nothing from that zip is read into bronze. The zip stays out of `_archive` and is moved to `_failed/<grain>/`, where a corrected copy can be resubmitted. `ledger_detail` gets a `FAILED` row with `recon_where=file`, `recon_source` set to the pattern that missed, counts 0, and `error_message` `recon file missing: <pattern>`.
 
 `control.next_run` says what the following run does. It is `hold` or `proceed`.
 
@@ -165,7 +165,7 @@ When `control.where` is `file` and the zip has no member matching `control.file_
 `source.zip_on_fail` is `continue` or `block_zip`.
 
 - `continue`: the other members of that zip load. The bad member is `FAILED` in `ledger_detail` and, when a `fail` rule or schema drift caused it, the existing park task moves that member to `_failed`. The job still fails, so the problem is not a green run.
-- `block_zip`: after the refresh, if any member of that zip is `FAILED` or its recon does not match, every member of that zip is removed from bronze and quarantine for this batch and recorded `FAILED`. The archive stays in `_unpacked/<grain>/` with that outcome. The job fails.
+- `block_zip`: after the refresh, if any member of that zip is `FAILED` or its recon does not match, every member of that zip is removed from bronze and quarantine for this batch and recorded `FAILED`. The archive stays in `_archive/<grain>/` with that outcome. The job fails.
 
 Recon runs after `refresh_pipeline`, comparing the control figure with the ledger counts for that member (and the column sum when declared). A mismatch is a failure of that member. It uses the same `zip_on_fail` choice. Good files are not quarantined to represent a mismatch.
 
@@ -193,7 +193,7 @@ Check, after the load, on that same detail row:
 
 Example. The ctl `cm.ctl` has a header and one row, `row_count=1000`, `premium_sum=50000.25`, for `cm.csv`. The load read 1000 rows, quarantined 2, and inserted 998. The detail row shows `recon_source=cm.ctl`, `recon_count=1000`, `recon_actual_count=1000`, `recon_sum=50000.25`, `recon_actual_sum` equal to the sum of `premium` on those 1000 rows, `rows_inserted=998`, `rows_quarantined=2`. The count matches. The 2 quarantined rows do not by themselves fail recon.
 
-- One row for the zip: `src_file_name` is the zip name, `src_file_path` is its path under `_unpacked/<grain>/` or `_failed/<grain>/`, status `PROCESSED`, `WARNING`, or `FAILED`. Its message starts with `archive:` so the park task does not treat it as a blocked data file. Its recon columns summarise the members (how many matched, how many did not).
+- One row for the zip: `src_file_name` is the zip name, `src_file_path` is its path under `_archive/<grain>/` or `_failed/<grain>/`, status `PROCESSED`, `WARNING`, or `FAILED`. Its message starts with `archive:` so the park task does not treat it as a blocked data file. Its recon columns summarise the members (how many matched, how many did not).
 - One row per data member, written by the existing hook when the pipeline read it. The file name contains the zip name. The recon task appends the row that carries the six columns.
 - A zip that never extracts (corrupt, no member matched, control file unreadable) still gets the zip row and a `FAILED` member row for each file that was expected and not loaded. Counts are 0, never null. `recon_source` says what could not be read.
 - Warnings already produced by the hook (rescued values, added columns, warn rules) stay warnings. A recon that matches does not clear them.
@@ -207,20 +207,20 @@ Every zip and every member ends the run in exactly one place, and that place has
 - Loaded member: under `raw_path/<grain>/`, status `PROCESSED` or `WARNING`.
 - Failed member: under `_failed/<grain>/` when a fail rule or schema drift parked it, status `FAILED`.
 - Corrupt, truncated, encrypted, nested, or already-processed zip: under `_failed/<grain>/`, status `FAILED`, counts 0.
-- Successful zip: under `_unpacked/<grain>/`, with its own archive row.
+- Successful zip: under `_archive/<grain>/`, with its own archive row.
 
 A member written to `raw_path` that the pipeline did not read gets a `FAILED` row in the same run (`error_message` `not loaded: <path>`). A zip left in `inbound/` after the unpack task is the same kind of failure. Counts on those rows are 0. The job fails. No file stays on the volume without a ledger row, and no ledger row points at a path the run did not place.
 
 A scheduled run does not load a path that is already in bronze. The first load of a new path appends, which is the tested path. A second load happens only through backfill. Backfill already deletes the earlier bronze and quarantine rows for that `_src_file_path` and keeps the new batch (`_remove` in [backfill.py](framework_lff_lib/lakeflow_framework/backfill.py)). The new rows are the only copy of that file. Other files and other dates stay. A load does not clear the whole table, or a whole date, because one file arrived. This build does not add a second delete.
 
-## Reprocess from `_unpacked` or `_failed`
+## Reprocess from `_archive` or `_failed`
 
 `framework_backfill` accepts the zip path, not only the extracted member.
 
 - `mode=failed` reloads a zip whose latest ledger row is `FAILED`, from `_failed/<grain>/`.
-- `mode=files` reloads a zip that succeeded, from `_unpacked/<grain>/`, or a member already extracted.
+- `mode=files` reloads a zip that succeeded, from `_archive/<grain>/`, or a member already extracted.
 
-The grain folder on the zip's path is the one used again. Reprocess does not stamp a new processed date. Extract writes the members back to `<raw_path>/<same grain>/<zip>__<member>`. The existing reload then deletes that path's earlier rows and loads the file through the same rules. On success the zip sits in `_unpacked/<same grain>/`. A zip that fails again sits in `_failed/<same grain>/`. Both moves write a new ledger row, so the reprocess is accounted the same way as the first run.
+The grain folder on the zip's path is the one used again. Reprocess does not stamp a new processed date. Extract writes the members back to `<raw_path>/<same grain>/<member>`. The existing reload then deletes that path's earlier rows and loads the file through the same rules. On success the zip sits in `_archive/<same grain>/`. A zip that fails again sits in `_failed/<same grain>/`. Both moves write a new ledger row, so the reprocess is accounted the same way as the first run.
 
 ## What is not in this build
 

@@ -90,7 +90,10 @@ FAILED_FOLDER = "_failed"
 BACKFILLED_FOLDER = "_backfilled"
 # Where a zip goes once its members are written, at the root of the volume under its processed
 # date. Reserved like the two above.
-UNPACKED_FOLDER = "_unpacked"
+ARCHIVE_FOLDER = "_archive"
+# What ARCHIVE_FOLDER was called before. A backfill still finds a zip archived there, and no table
+# may read it.
+LEGACY_ARCHIVE_FOLDER = "_unpacked"
 # Zips land in this folder of the volume unless the spec names another. Auto Loader never reads it.
 ZIP_FOLDER = "inbound"
 ZIP_ON_FAIL = ("continue", "block_zip")
@@ -100,14 +103,15 @@ NEXT_RUN = ("proceed", "hold")
 # What an acknowledgement file (``<name><suffix>``) is named after: the delivery itself (the zip or
 # the plain file), each control file in a zip, or each data file in a zip.
 ACK_SUFFIX = ".OK"
+# What an acknowledgement file is named after: the delivery itself (<zip name> or <data file name>),
+# or, for a zip, each of its control files (<control file name>, such as X.ctl -> X.ctl.OK).
+ACK_OF = ("delivery", "control")
 _ACK_WAIT = re.compile(r"^\s*(\d+)\s*([smhd])\s*$")
 _ACK_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 # Formats whose recon can be a line of the data file: the file is read as lines.
 INLINE_FORMATS = frozenset({"csv", "delimited", "text", "fixed_width"})
 # The part of a member name, and of its control file's name, that ties the two together.
 TOKEN = "{token}"  # noqa: S105 - a name placeholder, not a secret
-# A member is written as <zip file name>__<member file name>.
-MEMBER_SEPARATOR = "__"
 # The processed date of a run is the folder its zips and members are written under.
 GRAIN_FORMAT = {"minute": "%Y%m%d%H%M", "day": "%Y%m%d", "month": "%Y%m"}
 INFER_SCHEMA_MODES = ("typed", "strings")
@@ -181,12 +185,15 @@ class Acknowledge:
     """A delivery is taken only once its own acknowledgement file is in the inbound folder too.
 
     The companion is ``<zip name><suffix>`` for a zip and ``<data file name><suffix>`` for a plain
-    file. It is never named after a control file and never read from inside the zip. Until
-    ``wait`` has passed since the delivery arrived each run records it waiting; after that it fails.
+    file (``of: delivery``, the default). A zip with a control file in it may instead have one
+    ``<control file name><suffix>`` per control file (``of: control``, such as ``X.ctl.OK``). It is
+    never read from inside the zip. Until ``wait`` has passed since the delivery arrived each run
+    records it waiting; after that it fails.
     """
 
     wait: timedelta
     suffix: str = ACK_SUFFIX
+    of: str = "delivery"
 
     @property
     def wait_text(self) -> str:
@@ -221,12 +228,12 @@ class ZipSource:
 
     @property
     def member_glob(self) -> str:
-        """The data files' names once written: the zip name, ``__``, then the member's name. A plain
-        file keeps its own name."""
+        """The data files' names once written. A file keeps the name it has in the zip (a plain
+        file keeps its own name), so the filter is the pattern that picked it."""
 
         if not self.packed:
             return self.glob
-        return "*" + MEMBER_SEPARATOR + self.members.replace(TOKEN, "*")
+        return self.members.replace(TOKEN, "*")
 
 
 @dataclass
@@ -581,6 +588,10 @@ class PipelineConfig:
             _put(document["quarantine"], "description", self.quarantine_description or None)
         _put(document, "job_name", self.job_name)
         _put(document, "delivery", self.delivery or None)
+        # Written so the manifest, which the pipeline reads, gives its ledger rows a source kind and
+        # a run identity: without them every row the pipeline wrote had both empty.
+        _put(document, "source_kind", self.source_kind or None)
+        _put(document, "run_as", self.run_as or None)
         _put(document["raw_to_bronze"], "watermark_column", self.watermark_column)
         if self.cluster_by:
             document["raw_to_bronze"]["bronze"]["cluster_by"] = list(self.cluster_by)
@@ -1449,7 +1460,7 @@ def _parse_file_source(
 
 _ZIP_KEYS = frozenset({"glob", "members", "folder", "on_fail", "grain", "control", "acknowledge"})
 _INBOUND_KEYS = _ZIP_KEYS - {"members"}
-_ACK_KEYS = frozenset({"suffix", "wait"})
+_ACK_KEYS = frozenset({"of", "suffix", "wait"})
 _CONTROL_KEYS = frozenset(
     {"where", "file", "file_column", "count", "sum", "sum_column", "line", "delimiter", "next_run"}
 )
@@ -1530,24 +1541,33 @@ def _zip_source(
         )
     acknowledge = None
     if value.get("acknowledge") is not None:
-        acknowledge = _acknowledge(value["acknowledge"], key, label, errors)
+        acknowledge = _acknowledge(value["acknowledge"], control, key, label, errors)
     if len(errors) > found or not (glob and members and control):
         return None
     return ZipSource(glob, members, control, folder, on_fail, grain, acknowledge, packed)
 
 
-def _acknowledge(value: Any, key: str, label: str, errors: list[str]) -> Acknowledge | None:
+def _acknowledge(
+    value: Any, control: Control | None, key: str, label: str, errors: list[str]
+) -> Acknowledge | None:
     if not isinstance(value, dict):
         errors.append(f"{label}: {key}.acknowledge must be a mapping with wait, such as wait: 2h")
         return None
-    if "of" in value:
-        errors.append(
-            f"{label}: {key}.acknowledge does not take of; the companion is always the "
-            "delivery's own file, <zip name>.OK or <data file>.OK"
-        )
-    unknown = sorted(set(value) - _ACK_KEYS - {"of"})
+    unknown = sorted(set(value) - _ACK_KEYS)
     if unknown:
         errors.append(f"{label}: {key}.acknowledge does not take {', '.join(unknown)}")
+    of = str(value.get("of") or "delivery")
+    if of not in ACK_OF:
+        errors.append(
+            f"{label}: {key}.acknowledge.of must be one of {', '.join(ACK_OF)}: the companion is "
+            "<zip name>.OK or <data file>.OK (delivery), or <control file name>.OK (control)"
+        )
+        of = "delivery"
+    elif of == "control" and (key != "zip" or control is None or control.where != "file"):
+        errors.append(
+            f"{label}: {key}.acknowledge.of control needs a zip with zip.control.where file: "
+            "the companion is named after each control file in the zip"
+        )
     suffix = str(value.get("suffix") or ACK_SUFFIX)
     if not suffix.startswith(".") or len(suffix) > 10 or not _NAME_PATTERN.match(suffix):
         errors.append(f"{label}: {key}.acknowledge.suffix is a file name ending, such as .OK")
@@ -1559,7 +1579,7 @@ def _acknowledge(value: Any, key: str, label: str, errors: list[str]) -> Acknowl
         )
         return None
     seconds = int(wait.group(1)) * _ACK_UNITS[wait.group(2)]
-    return Acknowledge(timedelta(seconds=seconds), suffix)
+    return Acknowledge(timedelta(seconds=seconds), suffix, of)
 
 
 def _control(
@@ -1674,8 +1694,9 @@ def _check_zip(
     below = "/".join(parts[4:])  # Volumes / catalog / schema / volume / ...
     if not below or below == zipped.folder or below.startswith(zipped.folder + "/"):
         errors.append(
-            f"{label}: {key}.folder {zipped.folder} must not hold the files the table reads; give "
-            "the table a raw_path"
+            f"{label}: {key}.folder {zipped.folder} must not hold the files the table reads. "
+            f"raw_path is where extracted files go and {key}.folder is where deliveries land "
+            f"({ZIP_FOLDER} unless set), so give each its own folder name; any names will do"
         )
     elif zipped.folder.startswith(below + "/"):
         errors.append(f"{label}: {key}.folder {zipped.folder} must not be inside raw_path {below}")
@@ -1697,6 +1718,8 @@ def _zip_document(zipped: ZipSource) -> dict[str, Any]:
         document["on_fail"] = zipped.on_fail
     if zipped.acknowledge is not None:
         ack: dict[str, Any] = {"wait": zipped.acknowledge.wait_text}
+        if zipped.acknowledge.of != "delivery":
+            ack["of"] = zipped.acknowledge.of
         if zipped.acknowledge.suffix != ACK_SUFFIX:
             ack["suffix"] = zipped.acknowledge.suffix
         document["acknowledge"] = ack
@@ -1720,8 +1743,11 @@ def _failed_folder_problem(path: str, load_method: str) -> str | None:
             f"{BACKFILLED_FOLDER} is reserved for files a backfill loaded before the pipeline read "
             "them; read another folder"
         )
-    if UNPACKED_FOLDER in below:
-        return f"{UNPACKED_FOLDER} is reserved for zips whose files were extracted; read another folder"
+    for reserved in (ARCHIVE_FOLDER, LEGACY_ARCHIVE_FOLDER):
+        if reserved in below:
+            return (
+                f"{reserved} is reserved for zips whose files were extracted; read another folder"
+            )
     if load_method in {"copy_into", "ctas", "autoloader"} and not below:
         return (
             f"{load_method} must read a folder below the volume root, because files a fail rule "

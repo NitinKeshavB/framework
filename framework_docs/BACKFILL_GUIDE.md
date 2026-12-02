@@ -75,7 +75,7 @@ and the job waits for the update, up to 6 hours.
 
 A zip or inbound table: name the delivery (`files=ABS_20261101.zip`, or `files=TI_20261101060000AU.csv`
 for a plain file) to take it again into the grain it was first processed in. Only that delivery's
-files are replaced, its recon is checked as in a regular run, and it ends in `_unpacked/<grain>/`
+files are replaced, its recon is checked as in a regular run, and it ends in `_archive/<grain>/`
 when it reconciles or `_failed/<grain>/` when not. A backfill does not wait for a `.OK` file.
 
 ---
@@ -150,6 +150,7 @@ Notes:
   `files=TI_20261101060000AU.csv` for a plain inbound file. A corrected copy in the inbound folder is
   used first. It is taken into the grain it was first processed in, and a file the new delivery no
   longer has is taken out of the table. The `.OK` is not waited for again.
+- A zip still waiting for its acknowledgement (`archive: acknowledgement missing`) stays in `inbound/` and the regular run takes it when the `.OK` arrives. `mode=failed` with no files leaves it out, so a backfill never releases a delivery without its acknowledgement; name it with `files=` if you mean to.
 - With a zip table under `next_run: hold`, other zips wait until the failed one loads and reconciles.
 - A job has no "succeeded with warning" status. The warning is in the task output and the ledger.
 
@@ -160,4 +161,4 @@ Notes:
 | Status and counts per file | `framework_meta.v_ledger_detail`, `load_kind = backfill` |
 | The run | `framework_meta.v_ledger`; `v_load_failures` for what is left |
 | Rows and why they were set aside | `<bronze table>_qrntn`, column `failed_rules` |
-| Where files sit | `_failed/`, `_backfilled/`, `_unpacked/` under the volume |
+| Where files sit | `_failed/`, `_backfilled/`, `_archive/` under the volume |

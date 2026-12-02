@@ -189,7 +189,8 @@ def test_the_job_has_an_on_fail_parameter_that_is_empty_by_default_and_passed_to
     job = yaml.safe_load(JOB.read_text(encoding="utf-8"))["resources"]["jobs"]["framework_backfill"]
     assert {item["name"]: item["default"] for item in job["parameters"]}["on_fail"] == ""
     task_parameters = job["tasks"][0]["spark_python_task"]["parameters"]
-    assert task_parameters[-1] == "{{job.parameters.on_fail}}" and len(task_parameters) == 9
+    assert task_parameters[-2] == "{{job.parameters.on_fail}}" and len(task_parameters) == 10
+    assert task_parameters[-1] == "{{job.run_id}}"  # so the ledger rows carry the job run
     assert "rescued_columns" not in {item["name"] for item in job["parameters"]}
 
 

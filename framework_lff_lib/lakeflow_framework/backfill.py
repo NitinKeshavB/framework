@@ -33,6 +33,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from lakeflow_framework.config import (
@@ -71,6 +72,7 @@ from lakeflow_framework.pipeline import (
     is_file_load,
     quarantine_frame,
     read_columns,
+    recon_sum_column,
     stage_frame,
 )
 from lakeflow_framework.pipeline_metrics import (
@@ -79,6 +81,7 @@ from lakeflow_framework.pipeline_metrics import (
     FILE_SCHEMA,
     LOAD_TIME_SLACK,
     apply_files,
+    effective_run_as,
     file_records,
     mark_failed,
     write_rows,
@@ -416,7 +419,7 @@ def check_files_belong(config: PipelineConfig, selection: Selection) -> None:
 
     for path in selection.paths:
         if config.zip is not None and _is_delivery(config, path):
-            continue  # a delivery sits in the inbound folder, _failed, or _unpacked, not the table's
+            continue  # a delivery sits in the inbound folder, _failed, or _archive, not the table's
         if not plain_path(path).startswith(config.path):
             raise BackfillError(
                 f"{path} is not in this table's folder {config.path}: "
@@ -697,7 +700,14 @@ def run_backfill(
             _load(spark, config, selection, result, batch=batch, update_id=update_id)
         except Exception as exc:
             _record_failure(
-                spark, config, result, exc, started=started, update_id=update_id, batch=batch
+                spark,
+                config,
+                result,
+                exc,
+                started=started,
+                update_id=update_id,
+                batch=batch,
+                job_run_id=job_run_id,
             )
             raise
         # Each micro-batch wrote its files to ledger_detail as it went.
@@ -745,7 +755,15 @@ def run_backfill(
             spark, catalog, config, zips, result.files, update_id=update_id, since=started
         )
         result.warnings.extend(f"zip did not reconcile: {item}" for item in failed_zips)
-    _record(spark, config, result, started=started, update_id=update_id, batch=batch)
+    _record(
+        spark,
+        config,
+        result,
+        started=started,
+        update_id=update_id,
+        batch=batch,
+        job_run_id=job_run_id,
+    )
     if failed_zips:
         from lakeflow_framework.zip_ingest import ZipFailure
 
@@ -803,26 +821,39 @@ def _load(
         reader = reader.option(key, value)
     read = reader.load(config.path)
     bronze = config.table_name("bronze")
-    if selection.mode == "rescue":
-        # What the files have that the table has not yet goes back into _rescued_data, and the file is
-        # recorded with a warning. Once the table has the column, a later run reads it as a column.
-        have = {name.lower() for name in _bronze_columns(spark, config)}
-        if RESCUED_DATA.lower() not in have:
-            raise BackfillError(
-                f"{bronze} has no {RESCUED_DATA} column: its format carries its own columns"
-            )
+    # What the files have that the table has not yet goes back into _rescued_data, and the file is
+    # recorded with a warning. Once the table has the column, a later run reads it as a column. This
+    # holds in every mode for a zip table: a reload reads with a fresh schema, so a column the regular pipeline rescued
+    # (it was added to the file after the table's schema was set) would otherwise be read as a column
+    # and the insert would fail with too many columns.
+    have = {name.lower() for name in _bronze_columns(spark, config)}
+    can_rescue = RESCUED_DATA.lower() in have
+    if selection.mode == "rescue" and not can_rescue:
+        raise BackfillError(
+            f"{bronze} has no {RESCUED_DATA} column: its format carries its own columns"
+        )
+    # Mode rescue always did this. Other modes do it for a zip table only: every other table's
+    # reload behaves as it did.
+    if can_rescue and (selection.mode == "rescue" or config.zip is not None):
         # A fixed-width line is cut by the spec's columns, so there is no file column to compare.
         fixed = config.file_format == "fixed_width"
         in_file = {name.lower() for name in read.columns}
-        result.not_in_file = (
-            []
-            if fixed
-            else [name for name in _data_columns(spark, config) if name.lower() not in in_file]
-        )
+        if selection.mode == "rescue":
+            result.not_in_file = (
+                []
+                if fixed
+                else [name for name in _data_columns(spark, config) if name.lower() not in in_file]
+            )
         extras = [] if fixed else [name for name in read.columns if name.lower() not in have]
         if extras:
             result.not_in_table = extras
             read = fold_into_rescued(read, extras)
+            if selection.mode != "rescue":
+                result.warnings.append(
+                    f"{len(extras)} column(s) in the file(s) are not in the table: "
+                    f"{', '.join(extras)}. Their values are kept in {RESCUED_DATA}, as the "
+                    "regular load keeps them"
+                )
     staged = stage_frame(read.selectExpr(*read_columns(config, datetime.now(UTC))), config, batch)
     # A table without rules or a quarantine block has no quarantine table: its bad rows are dropped.
     quarantine = config.table_name("quarantine") if config.has_quarantine else None
@@ -855,6 +886,7 @@ def _load(
                 this_run=False,
                 quarantine=quarantine is not None,
                 rescued=keeps_rescued(config),
+                sum_column=recon_sum_column(config),
             )
         ).collect()
         files = [_as_file(row) for row in counted]
@@ -990,8 +1022,18 @@ def _as_file(row: Any) -> dict[str, Any]:
         "blocking_rules": data["blocking_rules"],
         "rows_warned": int(data.get("rows_warned") or 0),
         "rescued_keys": data.get("rescued_keys") or "",
+        "sum_loaded": data.get("sum_loaded"),
+        "sum_quarantined": data.get("sum_quarantined"),
+        "sum_dropped": _plus(data.get("sum_dropped"), data.get("sum_blocked")),
+        "sum_unparsable": int(data.get("sum_unparsable") or 0),
         "load_kind": "backfill",
     }
+
+
+def _plus(first: Any, second: Any) -> Any:
+    if first is None and second is None:
+        return None
+    return Decimal(str(first or 0)) + Decimal(str(second or 0))
 
 
 def _remove(spark: Any, paths: list[str], *tables: str, keep_batch: str | None = None) -> int:
@@ -1109,13 +1151,22 @@ def _record_failure(
     started: datetime,
     update_id: str,
     batch: str,
+    job_run_id: str | None = None,
 ) -> None:
     """Record a load that stopped as FAILED, with the files it did finish. The job then fails."""
 
     result.error = _root_message(exc)
     try:
         result.files = _recorded_files(spark, config, update_id)
-        _record(spark, config, result, started=started, update_id=update_id, batch=batch)
+        _record(
+            spark,
+            config,
+            result,
+            started=started,
+            update_id=update_id,
+            batch=batch,
+            job_run_id=job_run_id,
+        )
     except Exception:
         log.exception("could not record the failed backfill %s", update_id)
 
@@ -1128,6 +1179,7 @@ def _record(
     started: datetime,
     update_id: str,
     batch: str | None = None,
+    job_run_id: str | None = None,
 ) -> None:
     """One ledger row for the table and one per file, like a load of the pipeline."""
 
@@ -1148,11 +1200,11 @@ def _record(
         "target_status": "COMPLETED",
         "ended_at": ended,
         "batch_id": batch,
-        "job_run_id": None,
+        "job_run_id": job_run_id,
         # Not a pipeline update, but the table's pipeline is known, and v_ledger names it from this.
         "update_pipeline_uuid": _known_pipeline(spark, config),
         "source_kind": config.source_kind or "",
-        "run_as": config.run_as or "",
+        "run_as": config.run_as or effective_run_as(spark),
         "target_table": config.table_name("bronze"),
         "rows_read": read,
         "rows_inserted": written,

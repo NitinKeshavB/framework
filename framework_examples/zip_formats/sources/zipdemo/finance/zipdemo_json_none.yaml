@@ -12,7 +12,7 @@ data:                                       # REQUIRED. classification is requir
   classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
 source:
-  raw_path: json_none/                      # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  raw_path: json_none/                      # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<member>
   format: json                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   schema_evolution: rescue                  # optional. rescue (default) | add_new_columns | fail | none
   # optional, not set here:

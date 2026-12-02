@@ -185,7 +185,7 @@ def _zip_table(bundle: Path, name: str, members: str = "rcpt_*.csv") -> Path:
     return path
 
 
-def test_a_zipped_table_is_unpacked_before_the_pipeline_and_reconciled_after(bundle: Path) -> None:
+def test_a_zipped_table_is_archive_before_the_pipeline_and_reconciled_after(bundle: Path) -> None:
     _zip_table(bundle, "receipts")
     generate(bundle)
     job = _job(bundle)
@@ -896,7 +896,8 @@ def test_billing_raw_to_bronze_is_pipeline_job_dataflow_and_flows(bundle: Path) 
     assert ("* EXCEPT (_dq_failed_rules, _dq_result)",) in spark.readStream.selects
     assert (
         "* EXCEPT (_dq_failed_rules, _dq_result)",
-        "_dq_failed_rules AS failed_rules",
+        # new_columns only warns under rescue, so it is not named as a reason for quarantine
+        "filter(_dq_failed_rules, rule -> rule NOT IN ('new_columns')) AS failed_rules",
     ) in spark.readStream.selects
 
     _add_table(bundle, "credits", "billing")

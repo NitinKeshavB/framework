@@ -7,7 +7,7 @@ spec and regenerate. `./run.sh bundle:validate` regenerates it first.
 
 | Team or project | Tables | Source systems |
 | --- | --- | --- |
-| fdh | 3 | abs |
+| fdh | 4 | abs |
 
 ## finance / abs
 
@@ -26,6 +26,7 @@ Raw schema: `abs_raw`. Files land in a volume here as delivered, and bronze read
 | abs_accounting | evening | fdh | volume abs_raw.finance_source_extract/ (csv) | volume_files | abs_bronze.accounting_abs | nitinkeshav.bolla@allianz.com.au |
 | abs_gl | daily | fdh | volume abs_raw.gl_source_extract/ (csv) | volume_files | abs_bronze.gl_abs | nitinkeshav.bolla@allianz.com.au |
 | abs_tax | tax_evening | fdh | volume abs_raw.tax_source_extract/ (csv) | volume_files | abs_bronze.gl_tax | nitinkeshav.bolla@allianz.com.au |
+| abs_zip_demo_tax | zip_tax_evening | fdh | volume abs_raw.abs_zip_extract/unpacked (delimited) | volume_files | abs_bronze.gl_tax_zip | nitinkeshav.bolla@allianz.com |
 
 ```mermaid
 flowchart LR
@@ -39,4 +40,6 @@ flowchart LR
   abs_gl --> abs_bronze_gl_abs[abs_bronze.gl_abs]
   abs_tax_evening -->|fdh| abs_tax[abs_tax]
   abs_tax --> abs_bronze_gl_tax[abs_bronze.gl_tax]
+  abs_zip_tax_evening -->|fdh| abs_zip_demo_tax[abs_zip_demo_tax]
+  abs_zip_demo_tax --> abs_bronze_gl_tax_zip[abs_bronze.gl_tax_zip]
 ```

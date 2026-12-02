@@ -85,7 +85,7 @@ deliveries and their schedules, the owner. A table spec only repeats a value to 
 | Field | Mandatory? | Values | Use it when |
 | --- | --- | --- | --- |
 | `volume` | optional if `source.yaml` names `raw_volume.volume` | a volume in the source's raw schema | The table reads a different volume from the default |
-| `raw_path` | required for a zip table; otherwise optional | folder inside the volume (not a full `/Volumes/...` path) | The files are in a folder, not the volume root. Never `_failed`, `_unpacked`, `_backfilled` |
+| `raw_path` | required for a zip table; otherwise optional | folder inside the volume (not a full `/Volumes/...` path) | The files are in a folder, not the volume root. Never `_failed`, `_archive`, `_backfilled` |
 | `format` | **required** | `csv` `delimited` `text` `fixed_width` `json` `parquet` `avro` `excel` (`yaml` is accepted by the schema but refused from a raw volume) | Always |
 | `file_events` | optional, `false` | `true` `false` | Use file events to detect arrivals; Auto Loader reads only |
 | `external_location` | optional | text | `cloud_files` only, which is frozen |
@@ -255,15 +255,25 @@ Every format takes every action. The one thing `on_fail` never governs is a new 
 
 ## 6. `source.zip`: files that arrive in zip archives
 
-Add it under `source:`. The framework extracts each zip into `<raw_path>/<grain>/<zip>__<member>`
+Add it under `source:`. The framework extracts each zip into `<raw_path>/<grain>/<member>`
 before the pipeline runs, then checks the recon afterwards. The table must be `append`, must have
 a `raw_path`, and `raw_path` must not be (or be inside) the zip `folder`.
+
+**An extracted file keeps the name it has in the zip** (`BCAB_GRP_SI3_260926_02200.dat`, not
+`<zip name>__BCAB_...dat`). Which zip it came from is in the ledger (`src_object` on the file's row)
+and in the zip's `.json` beside it in `_archive/`. Two consequences:
+
+- Two deliveries whose zips hold a file of the same name cannot go into the same date folder. The
+  second is refused and nothing is overwritten (`archive: already processed: <path>. Files keep the
+  name they have in the zip ...`). Give the files distinct names, or deliver them on different days.
+- A file name starting with `.` or `_` is refused (`... would never load; rename it in the zip`),
+  because the pipeline skips such names.
 
 | Field | Mandatory? | Values / default | Use it when |
 | --- | --- | --- | --- |
 | `glob` | **required** | archive pattern ending `.zip` | Always |
 | `members` | **required** | data file pattern; `{token}` once | Always. Two tables may share a zip but must not match the same member |
-| `folder` | optional, `inbound` | a volume folder, not starting `_` | Zips land elsewhere |
+| `folder` | optional; if left out it is named `inbound` | **any** folder of the volume, `a/b` included; not starting `_` or `.`, no `..` or `//` | Always name it yourself: `folder: abs_zip_inbound`. It must differ from `raw_path` |
 | `on_fail` | optional, `continue` | `continue` `block_zip` | `continue`: other members load. `block_zip`: one bad member takes the whole zip out |
 | `grain` | optional; default is set from the delivery's schedule | `day` `minute` `month` | The date folder: `yyyymmdd`, `yyyymmddhhmi`, `yyyymm`. Set it only to override the schedule |
 | `control` | optional, `{where: none}` | block below | The sender gives a recon figure. Left out, every member just loads |
@@ -275,32 +285,118 @@ unzipped and loaded like any other file, with no recon and no waiting.
 ### Where to put the zips: the volume layout
 
 ```
-/Volumes/<catalog>/<raw_schema>/<volume>/          the volume (source.yaml raw_volume)
-  inbound/                  YOU CREATE. Upload zips here (zip.folder, default "inbound")
-  <raw_path>/<grain>/       the job creates. Members: <zip name>__<member name>
-  _unpacked/<grain>/        the job creates. The zip after a good extract, plus <zip>.json (its recon)
+/Volumes/<catalog>/<raw_schema>/<volume>/          <volume>: any name; source.yaml raw_volume or the table's source.volume
+  <zip.folder>/             YOU CREATE, with any name you set in zip.folder (default "inbound"). Upload zips here
+  <raw_path>/<grain>/       the job creates. <raw_path> is any name you set. Members: <member name>
+  _archive/<grain>/        the job creates. The archive of what arrived: the zip, its control files (X.ctl), its .OK files, and <zip>.json (the recon and what was verified)
   _failed/<grain>/          the job creates. A zip that failed, or a file a fail rule or drift blocked
   _backfilled/              the job creates. Files a backfill loaded before the pipeline did
 ```
 
-- **Create once, before the first run:** the schema, the volume, and the `inbound/` folder. If
-  `inbound/` does not exist the unpack step finds no zip and does nothing, without an error. Every
-  other folder is created by the job. `<raw_path>` is the table's `raw_path`.
+Three names are yours: the volume, `zip.folder` (where zips land) and `raw_path` (where the extracted
+files go). Nothing in the framework depends on the word `inbound`; it is only what `zip.folder` is
+called when you do not set it. `_archive`, `_failed` and `_backfilled` are fixed. (`_archive` was
+called `_unpacked`; a backfill still finds a zip archived there, but nothing new goes there.)
+
+- **Create once, before the first run:** the schema, the volume, and the `<zip.folder>` folder. If
+  it does not exist the unpack step finds no zip and does nothing, without an error. Every other
+  folder is created by the job.
 - **`<grain>`** is the run's date in UTC: `yyyymmdd` (once a day), `yyyymmddhhmi` (more than once a
   day or `file_arrival`), `yyyymm` (once a month). Set it with `zip.grain` or let the delivery's schedule choose.
-- **`inbound/` is flat: no date folders.** Only files directly in it are read; a subfolder is
-  ignored, so a zip in `inbound/20261101/` is never extracted. Put the date in the zip's name
-  (`CM_20261101.zip`, matched by `zip.glob`). The job adds the date folder itself, under `raw_path`,
-  `_unpacked` and `_failed`, from the run's clock, not from the name.
+- **Deliveries are read from `<zip.folder>` and from the folders directly inside it.** A sender may
+  write `<zip.folder>/20261101/X.zip` (a date folder) or `<zip.folder>/X.zip`; both are taken. Each
+  folder is read on its own, so an acknowledgement must sit **beside its zip, in the same folder**. A
+  folder starting with `.` or `_` is skipped. Nothing deeper is read: files two levels down
+  (`<zip.folder>/2026/20261101/X.zip`) are not taken, and the ledger says so (below). The date
+  folder the job adds under `raw_path`, `_archive` and `_failed` comes from the run's clock, not
+  from the sender's folder or the zip's name.
 - **Upload the whole zip before the job runs.** A zip still being copied is read as corrupt and
   moved to `_failed`. Upload under a name starting with `.` or `_` (for example `.ABS_20261101.zip`)
   and rename it when complete: those names are skipped.
-- **Name it to match `zip.glob`.** A zip no table's glob matches stays in `inbound/` untouched.
-- **Never put zips in `raw_path`** and never name `zip.folder` something starting with `_` or
-  holding the table's files; validation refuses it. Nothing reads `_unpacked`, `_failed` or `_backfilled`.
+- **Name it to match `zip.glob`.** A zip no table's glob matches stays in `<zip.folder>` untouched.
+- **Never put zips in `raw_path`.** `zip.folder` cannot start with `_` or `.`, and cannot be the
+  same folder as `raw_path`, or inside it, or contain it. Validation refuses it ("must not hold the
+  files the table reads"). Two tables may share one `zip.folder`. Nothing reads `_archive`, `_failed` or `_backfilled`.
 - A zip is taken once. The same name arriving again is moved to `_failed/<grain>/` as
   `already processed`. Reload it with a backfill (see BACKFILL_GUIDE.md).
-- Several tables may share one `inbound/` folder; each takes only the zips its `glob` matches.
+- Several tables may share one `<zip.folder>`; each takes only the zips its `glob` matches.
+
+### What is verified before anything loads
+
+The unpack step finishes, and checks everything in a zip, before the pipeline starts:
+
+1. **Every file in the zip is read through and its checksum checked**, the data files, the control
+   files and anything else. A zip damaged anywhere fails whole (`corrupt or truncated zip: bad
+   checksum for X`).
+2. **Each data file is written under a hidden name and checked against its control**: its row count
+   must equal the control's count, and the sum of `sum_column` the control's sum. Nothing is visible
+   to the pipeline yet.
+3. **Only when every file agrees are they all placed in `<raw_path>/<grain>/`.** One file that does
+   not match places none of the zip, and the zip goes to `_failed/` with both numbers in the message.
+4. **The control files are kept**, as the sender wrote them, in `_archive/<grain>/` beside the zip.
+   They are never put in `<raw_path>`, so no table reads them.
+5. **The ledger row says what was checked**: `verified against its control before loading: X.dat: 226274
+   rows, sum 24694559.63 = control X.ctl`, and the same figures are in `<zip>.json`.
+
+The control's figure is the same whether it comes from a control file (`where: file`) or from the
+first or last line of the data file (`where: inline`, for a zip or a plain file). Either way it is
+matched **before** anything is placed, and a difference fails the delivery up front.
+
+- **Count:** the control's count must equal the file's data rows exactly.
+- **Sum:** compared to **5 decimal places**. Both the control's and the file's sum are rounded to 5
+  places, so `30.50004` is not `30.50000`, and a control written as `30` does not accept a file that
+  sums to `30.4`. A difference after the 5th place is ignored.
+
+**A refusal is logged in `ledger_detail`**, one row for the zip and one for **each file** in it. A
+file's row has its own name and path, the control file (or `last line` / `first line`), and both
+figures: `recon_count` and `recon_sum` are the control's, `recon_actual_count` and `recon_actual_sum`
+are the file's. The file that did not match says `recon count: control 3, file 2 in X.dat (control
+X.ctl)`; the others say they were held back with it. None of these file rows starts with `archive:`.
+
+After the load, `reconcile_zips` checks again, this time against what reached bronze and quarantine:
+
+- **A file that does not reconcile does not stay loaded.** Its rows are taken out of bronze and
+  quarantine whatever `on_fail` says (`block_zip` also takes out the rest of the zip), its row says
+  FAILED, and the job fails.
+- **A count or sum that does not match is a failure, and so is an incomplete load.** The rows
+  physically stored for a file in bronze and quarantine are counted in the tables. Those, plus the rows
+  a rule dropped, must equal the control's count (or, with no control, the rows the pipeline read).
+  Fewer or more is FAILED, with the details on the file's row: `incomplete load: X.ctl says 226274
+  row(s) for X.dat, but 226270 are stored in bronze and quarantine and 0 were dropped (226270 in all; the
+  pipeline read 226274, and reported ... inserted, ... quarantined)`. The file's rows are taken out, as
+  for any recon failure. (When the tables cannot be counted at all, this check is skipped; the count
+  and sum checks above still run.)
+
+### A delivery stays together
+
+A delivery is the zip, its control files (`X.ctl`), its acknowledgement files (`X.ctl.ok` or
+`<zip>.OK`) and its `<zip>.json`. They always sit in the **same** folder, so a backfill finds all of
+them where the zip is:
+
+| State | Where the whole delivery is |
+| --- | --- |
+| Taken and fine | `_archive/<grain>/` |
+| Failed (unpack, a blocked or drifted data file, or a recon that did not reconcile) | `_failed/<grain>/`. The data files that failed go to `_failed/<raw_path>/<grain>/` and are out of the raw path, so a later run cannot load them |
+| Reprocessed by a backfill, and fine | back in `_archive/<grain>/`, with the same companions |
+
+**Whatever happens to a delivery, its files go the same way, and the inbound folder is left ready.**
+A zip taken, failed, refused as already processed, or expired waiting for its `.ok`: the zip, its
+`.ok` files and (in `_failed`) copies of its control files all move together, so nothing of it is left
+in the inbound folder. A date folder (`inbound/20261101/`) this empties is removed; the inbound folder
+itself is never removed, and a folder that still holds something is kept. A delivery still waiting for
+its `.ok` stays as it is.
+
+An acknowledgement file with **no delivery beside it** (left from a delivery that has gone, or sent
+before its delivery arrived) is not moved or deleted, because it would release a later delivery of
+the same name. The ledger says so each run: `archive: not matched: X.ctl.ok is an acknowledgement file
+with no delivery beside it ...`. Remove it if its delivery is gone.
+
+**A backfill checks first.** The manifest records the control and acknowledgement files the delivery
+came with. Before a backfill (even a dry run) touches anything, it checks they are all still beside
+the zip. If one is missing it stops and records nothing:
+`X.zip cannot be reprocessed: files that came with it are missing from <folder>: X.ctl.ok. Put them
+back beside the zip, or give a corrected zip in <inbound>`. A corrected zip put in the inbound folder
+has no manifest, so there is nothing to check; its control files are then kept from the new zip.
 
 ### `control.where`: where the recon figure is
 
@@ -369,26 +465,28 @@ it loads. Only the first line (or the schema) is read, so the check costs nothin
 
 ### Acknowledgement files (`.OK`)
 
-Some senders write a companion file once a delivery is complete. A zip waits for `<zip name>.OK`
-beside the zip (`BPC_GRP_260427_060000_1.ZIP.OK`). A plain file waits for `<file name>.OK`
-(`TI_20261101060000AU.csv.OK`). The `.OK` is never inside the zip and is never named after a
-control file. Add `acknowledge` and the delivery is taken only once that file is in the same
-folder. Leave it out and nothing waits. A backfill does not wait.
+Some senders write a companion file once a delivery is complete. By default a zip waits for
+`<zip name>.OK` beside the zip (`BPC_GRP_260427_060000_1.ZIP.OK`) and a plain file waits for
+`<file name>.OK` (`TI_20261101060000AU.csv.OK`). Some senders instead write one per control file:
+`X.ctl.ok` for the `X.ctl` inside the zip. Use `of: control` for those. The `.OK` is never inside the
+zip. Add `acknowledge` and the delivery is taken only once that file is in the same folder. Leave it
+out and nothing waits. A backfill does not wait.
 
 | `acknowledge` field | Mandatory? | Values / default | Meaning |
 | --- | --- | --- | --- |
 | `wait` | **required** | `30m` `2h` `1d` (s, m, h, d) | How long after the delivery arrived (its upload time) the `.OK` may come |
-| `suffix` | optional, `.OK` | starts with `.`, at most 10 characters | Added to the delivery's own name. Matched in any case (`.ok`, `.OK`) |
+| `of` | optional, `delivery` | `delivery` `control` | What the companion is named after. `delivery`: the zip or the plain file. `control`: **each control file in the zip** (`X.ctl` -> `X.ctl.OK`), so every one must have its own; needs a zip with `control.where: file` |
+| `suffix` | optional, `.OK` | starts with `.`, at most 10 characters | Added to that name. Matched in any case (`.ok`, `.OK`) |
 
 Each run, for each delivery:
 
 - **all `.OK` files there:** the delivery is taken as usual; the `.OK` files move with it to
-  `_unpacked/<grain>/` (or `_failed/<grain>/`), and the ledger row says `acknowledged by ...`.
-- **one missing, inside `wait`:** nothing is taken; a WARNING row `archive: waiting: X.OK not arrived;
+  `_archive/<grain>/` (or `_failed/<grain>/`), and the ledger row says `acknowledged by ...`.
+- **one missing, inside `wait`:** nothing is taken; a FAILED row `archive: waiting: X.OK not arrived;
   the delivery fails after <deadline> UTC` is written, and the delivery stays in `inbound/`.
 - **one missing, past `wait`:** a FAILED row `archive: acknowledgement missing: X.OK did not arrive
-  within 2h of the delivery (...)`; the delivery moves to `_failed/<grain>/`. Reload it with a backfill
-  once the sender confirms it.
+  within 2h of the delivery (...)`. The delivery is NOT moved: it stays in `inbound/` and fails every
+  run (the job fails) until the `.OK` arrives, then the next run takes it normally.
 
 The `.OK` never loads and is never itself a delivery. A backfill takes a delivery without waiting.
 Expiry is judged when the job runs: with a `file_arrival` trigger the `.OK` arriving starts a run,
@@ -402,7 +500,77 @@ zip:
   members: "BCAB_GRP_PRD_{token}.dat"        # {token} is the unknown stamp shared with the .ctl
   control: {where: file, file: "BCAB_GRP_PRD_{token}.ctl", count: RECCOUNT, sum: RECSUM, sum_column: TWBTRG, delimiter: "|"}
   acknowledge: {wait: 2h}                    # BPC_GRP_<stamp>.ZIP.OK
+  # acknowledge: {wait: 2h, of: control}     # or BCAB_GRP_<stamp>.ctl.ok, one per control file
 ```
+
+### The ledger rows of a zip: one parent, one row per data file
+
+A zip with N data files has **N + 1 rows** in `ledger_detail`: a parent row for the zip, and one row
+for each data file. A zip with one file has 2 rows.
+
+| | Parent row (the zip) | File row (each data file) |
+| --- | --- | --- |
+| Written by | unpack, when the zip is taken | the pipeline, when it loads the file. It fills in the zip and the control figures as it writes the row, from the zip's manifest |
+| Says | `archive: extracted 1 file(s) into <folder>; verified against its control before loading: X.dat: 20 rows, sum 2130.66 = control X.ctl; control file(s) kept in ...; acknowledged by ...` | `PROCESSED` and its counts: read, inserted, quarantined, dropped |
+| `src_object` | the zip | **the zip it came from** |
+| Recon columns | the controls' count and sum, and what the files held, **added up** over the files | its own: the control file, the control's count and sum, and what the pipeline read and what the file held |
+| Counts (`rows_read`, `rows_inserted`, `rows_quarantined`, `rows_dropped`) | **empty (NULL)**: a zip counts no rows, so there is no figure to disagree with its files | its own |
+| `update_id` | `zip-<job run id>` (no pipeline update exists when it is written) | the pipeline update that loaded it |
+
+**After the load, a success writes nothing.** That the two rows are there, and no failure has been
+written over them, is how you know the delivery loaded and reconciled. The control figures were
+matched before the file was placed, and again after the load, and both agreed.
+
+**A failure after the load updates the rows that failed, in place.** Nothing is added, and a file
+that loaded fine is not touched:
+
+- The file's own row (found by the pipeline update and its path) becomes `FAILED`, with the reason
+  (`recon count: control 2, file 3 ...` or `incomplete load: ...`), its recon columns filled, and its
+  counts as they stand now (its rows are taken out, so inserted is 0 and dropped is what it held).
+  A file the pipeline never read has no row, so one is added for it.
+- The zip's row (found by where the zip was) becomes `FAILED`, at its new path in `_failed/`. Its
+  message keeps starting `archive: extracted ...`, so a zip is still known to have been extracted,
+  and adds `; failed after the load: ...`. Its counts and recon figures are the files' added up.
+
+Repairing a failed job run updates the same rows again; it never adds duplicates. A delivery
+refused **before** the load has no pipeline rows, so unpack writes its rows once (the zip's, and one
+per file) and they are final.
+
+To total rows loaded, sum the file rows: `error_message NOT LIKE 'archive:%'`, or their status.
+To list deliveries, use the parent rows: `error_message LIKE 'archive:%'`.
+
+**Which ids mean what.** `update_id` is the pipeline update for rows the pipeline wrote, `zip-<job run>` for rows the zip task wrote, and `backfill-<job run>` for a backfill. `v_ledger` and `v_ledger_detail` add resolved `job_run_id` and, on `v_ledger_detail`, `pipeline_update_id` (the update that loaded the row; a zip's own row takes the update of the files loaded from it).
+
+**No column is NULL.** What is not known or does not apply is written as: `0` for a count or a sum, `''` (empty text) for text such as `src_object` (a file from no zip), `failed_rules`, `error_message` (a success), `failure_reason`, `batch_id` and `pipeline_update_id` (nothing was loaded, for example a refused zip), and `none` for `recon_where` when no control or recon line was declared. A zip's own row has `0` counts: add up its file rows (`error_message NOT LIKE 'archive:%'`), not the zip's. Rows written before this rule are shown the same way by the views.
+
+**Sums by what became of the rows.** When the control gives a sum (`control.sum` with `sum_column`), each file's row has one column, `sum_breakdown`, that says what its rows added up to in that column: `loaded` (bronze), `quarantined` and `dropped` (a dropped row is kept nowhere, so this is the only place its amount is known; a file blocked by a `fail` rule has its good rows here too), and `unparsable` (how many values were not numbers). Query it as `sum_breakdown.dropped`. It is `0` in every part when there is no sum to check. The recon compares the control with the first three added together, to 5 decimal places, so a file whose bad rows were quarantined or dropped still reconciles when nothing is missing. A mismatch says how the rows added up: `loaded 20.50 + quarantined 0 + dropped 5.00`. A value that is not a number fails the file, naming the column, because the sum cannot be checked.
+
+**What each `on_fail` does to the status.** `quarantine`, `drop` and `warn` leave the file loaded and
+mark it `WARNING` (the job succeeds). `fail` blocks the file: `FAILED`, with the rule as the reason,
+whatever the figures say. A control or sum that does not match is `FAILED` in every case.
+
+A refused file was read and none of it kept: its row has `rows_read` = what it held and
+`rows_dropped` = the same, the way a blocked file does, and the zip's row has `0` counts. `load_ledger.job_run_id`
+is set for these zip-task rows.
+
+### What the ledger says when a delivery does not load
+
+Every case below writes a `ledger_detail` row under the zip update (`zip-<run id>`), with the reason
+in `error_message`, so a delivery that does not load is never silent:
+
+| `error_message` starts | Status | Meaning and fix |
+| --- | --- | --- |
+| `archive: not matched: X is in <folder> but matches none of: <globs>` | FAILED | A file is in the inbound folder and no table's `glob` takes it, so it is left in place. Fix the `glob` or the name. Names match in any case |
+| `archive: not matched: 20261101/ is a folder inside <folder>, two levels below inbound/ ... Move them up one level` | FAILED | Files are two levels below the inbound folder, where nothing is read. The message lists them. Move them up one level |
+| `archive: waiting: X.OK not arrived; the delivery fails after <time> UTC` | FAILED | The acknowledgement file named is missing and `wait` has not passed. Send exactly that name |
+| `archive: acknowledgement missing: X.OK did not arrive within 2h ...` | FAILED | `wait` passed. The delivery stays in `inbound/` and fails each run until the file arrives; no backfill needed |
+| `archive: no file matches <members> (matched in any case); the zip holds a, b` | FAILED | The zip is readable but none of its files fits `zip.members`. The message lists what it holds, so compare the names |
+| `archive: recon file missing: <control file>` | FAILED | `control.file` matches nothing in the zip |
+| `archive: recon count: ...` / `recon sum: ...` | FAILED | The sender's figure is not what the file holds. Both numbers are in the message and the recon columns |
+| `archive: already processed: ...` | FAILED | The same zip name came again; reload with a backfill. Its `.ok` files moved to `_failed/` with it |
+| `archive: not matched: X.ctl.ok is an acknowledgement file with no delivery beside it ...` | FAILED | An `.ok` is in the inbound folder with no zip next to it. Remove it if its delivery is gone |
+| `X.zip cannot be reprocessed: files that came with it are missing from <folder>: ...` | (backfill stops) | A control or acknowledgement file recorded for the zip is no longer beside it. Put it back |
+| `archive: corrupt or truncated zip` / `encrypted zip` / `zip inside a zip` | FAILED | The zip cannot be read |
 
 ### `source.inbound`: plain files with the same checks
 
@@ -518,7 +686,8 @@ Checklist for a new kind or option:
 | `set zip ... or inbound ..., not both` | both blocks set | keep one |
 | `inbound.glob names the data files` | a `.zip` name or `{token}` under `inbound` | name the data file; zips use `source.zip` |
 | `inbound.control.where file needs a zip` | a control file beside a plain file | use `inline` or `none`, or make it a zip |
-| `acknowledge does not take of` | `of: control` or `of: data` | drop `of`; the companion is `<zip name>.OK` or `<file name>.OK` |
+| `acknowledge.of must be one of delivery, control` | `of: data` or another value | `delivery` (the zip or file) or `control` (each control file) |
+| `acknowledge.of control needs a zip with zip.control.where file` | `of: control` on a plain `inbound` file, or a zip with no control file | use `delivery`, or give the zip a `control` of `where: file` |
 | `acknowledge.suffix is a file name ending` | no leading `.`, or longer than 10 | `.OK`, `.done` |
 | `acknowledge.wait is how long` | `wait` missing, `0`, or not like `2h` | `30m`, `2h`, `1d` |
 
@@ -534,3 +703,6 @@ How to reload files, put rescued values back into columns, and retry failed file
 ./run.sh check:rules <profile> <warehouse-id>   # engine check of every rule (regex compiles?)
 venv/bin/python -m pytest framework_tests/test_format_matrix.py framework_tests/test_zip_examples.py
 ```
+
+**Status rule.** Anything missing or not arrived (a control file, an acknowledgement, a delivery, a file no glob takes) is FAILED in ledger_detail. WARNING is only for data that loaded while a data-quality rule or schema drift (warn,
+escue, dd_new_columns) flagged it. A delivery still inside its wait is recorded FAILED but does not stop the job, because it may arrive on the next run.

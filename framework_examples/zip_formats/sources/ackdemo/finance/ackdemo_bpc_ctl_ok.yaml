@@ -6,7 +6,7 @@
 #   inbound/BPC_GRP_260427_060000_1.ZIP.OK         the sender's "complete" signal (empty). Never inside the zip
 #
 # How to use the options on a zip:
-#   acknowledge set     wait for <zip name>.OK. WARNING until wait, then FAILED and the zip goes to _failed/
+#   acknowledge set     wait for <zip name>.OK. FAILED while waiting, and FAILED every run after wait; the zip stays in inbound/ until the .OK arrives
 #   acknowledge omitted load as soon as the zip is there. A backfill never waits for .OK
 #   control.where file  one control file per data file, paired by {token}. Count and sum are checked
 #                       before the data file is placed for the pipeline. A miss loads nothing
@@ -32,7 +32,7 @@ data:                                       # REQUIRED. classification is requir
   classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
 source:                                     # REQUIRED. The files: format and its settings
-  raw_path: bpc/                            # REQUIRED. Members go to <raw_path>/<grain>/<zip>__<member>
+  raw_path: bpc/                            # REQUIRED. Members go to <raw_path>/<grain>/<member>
   format: delimited                         # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   delimiter: "|"                            # REQUIRED for csv and delimited. At most 3 characters, no quote
   header: true                              # optional. true (default) | false

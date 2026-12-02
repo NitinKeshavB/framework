@@ -65,6 +65,10 @@ the columns, and the globs. Keep the example's comments: they list each option a
   for a plain file: `glob` names the data file, and `control.where` is `inline` or `none`. Never set
   `zip` and `inbound` together.
 
+Folder names are the team's choice, so ask for them and never write `inbound` as if it were fixed:
+the volume (`source.volume`), where deliveries land (`zip.folder` or `inbound.folder`, default
+`inbound` only when unset) and where extracted files go (`raw_path`). The last two must differ.
+
 ## 4. Validate, then report what you did not verify
 
 ```

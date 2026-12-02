@@ -1,6 +1,6 @@
 """Reload files of one table, or refresh it, through the table's own rules (framework_backfill job).
 
-Arguments: catalog table mode files date_from date_to dry_run confirm on_fail. A blocked file does not
+Arguments: catalog table mode files date_from date_to dry_run confirm on_fail job_run_id. A blocked file does not
 fail the run: it is recorded FAILED in the ledger and reported as a warning here. on_fail, when given,
 judges the reloaded files by that action instead of the table's own, for this run only.
 """
@@ -18,9 +18,9 @@ def _flag(value: str) -> bool:
 
 
 def main() -> None:
-    catalog, table, mode, files, date_from, date_to, dry_run, confirm, on_fail = (
-        sys.argv[1:] + [""] * 9
-    )[:9]
+    catalog, table, mode, files, date_from, date_to, dry_run, confirm, on_fail, job_run_id = (
+        sys.argv[1:] + [""] * 10
+    )[:10]
     log = job_logging(f"backfill.{table}")
     spark = SparkSession.builder.getOrCreate()
     try:
@@ -34,6 +34,7 @@ def main() -> None:
                 dry_run=_flag(dry_run),
                 confirm=_flag(confirm),
                 on_fail=on_fail,
+                job_run_id=job_run_id or None,
             )
     except BackfillError as exc:
         raise SystemExit(f"backfill refused: {exc}") from exc

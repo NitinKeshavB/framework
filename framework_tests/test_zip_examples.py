@@ -134,13 +134,111 @@ def test_every_example_unpacks_a_zip_it_matches(tmp_path, monkeypatch, config):
     assert outcome.status == "PROCESSED", outcome.message
     (member,) = outcome.members
     written = Path(member.path)
-    assert written.parent.name == "20261101" and written.name == f"{path.name}__{_member(config)}"
+    assert written.parent.name == "20261101" and written.name == _member(config)
     if config.zip.control.where != "none":
         assert member.recon_count == 2
     if config.zip.control.sum is not None:
         assert member.recon_sum == "30.50"
     if config.zip.control.where == "inline":
         assert written.read_text() == _rows(config)
+
+
+@pytest.mark.parametrize("folder", ["incoming", "landing/zips", "ZIPS-In", "abs zips"])
+def test_a_team_can_name_the_folder_its_zips_land_in(tmp_path, monkeypatch, folder):
+    """`inbound` is only the default: zip.folder takes any name (and a/b), and nothing else needs it."""
+
+    (config,) = [c for c in _configs() if c.pipeline_id == "zipdemo_csv_ctl"]
+    root = tmp_path / "vol"
+    (root / folder).mkdir(parents=True)
+    monkeypatch.setattr(zip_ingest, "volume_root", lambda path: root)
+    config = dataclasses.replace(
+        config,
+        path=f"{root / 'csv_ctl'}/",
+        zip=dataclasses.replace(config.zip, folder=folder),
+    )
+    path = root / folder / config.zip.glob.replace("*", "20261101")
+    with zipfile.ZipFile(path, "w") as archive:
+        for member, data in _members(config).items():
+            archive.writestr(member, data)
+
+    assert list(zip_ingest.find_zips([config])) == [path]
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert outcome.status == "PROCESSED", outcome.message
+    assert (root / "_archive" / "20261101" / path.name).is_file()
+    assert not path.exists()
+
+
+GRAINS = {"day": "20261101", "minute": "202611010600", "month": "202611"}
+
+
+@pytest.mark.parametrize("grain", sorted(GRAINS))
+@pytest.mark.parametrize("packed", [True, False], ids=["zip", "plain file"])
+def test_every_delivery_is_written_under_its_processed_date_folder(
+    tmp_path, monkeypatch, grain, packed
+):
+    """<raw_path>/<yyyymmdd | yyyymmddhhmi | yyyymm>/..., so the volume shows when a file was taken."""
+
+    pipeline = "zipdemo_csv_ctl" if packed else "ackdemo_inbound_regular"
+    pool = [*_configs(), *_ack_configs()]
+    (config,) = [c for c in pool if c.pipeline_id == pipeline]
+    root = tmp_path / "vol"
+    folder = "any_name_you_like"
+    (root / folder).mkdir(parents=True)
+    monkeypatch.setattr(zip_ingest, "volume_root", lambda path: root)
+    config = dataclasses.replace(
+        config,
+        path=f"{root / 'extracted'}/",
+        zip=dataclasses.replace(config.zip, folder=folder, grain=grain),
+    )
+    name = config.zip.glob.replace("*", "20261101")
+    path = root / folder / name
+    if packed:
+        with zipfile.ZipFile(path, "w") as archive:
+            for member, data in _members(config).items():
+                archive.writestr(member, data)
+    else:
+        path.write_text("broker_id,amount\nB1,10.25\n")
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    assert outcome.status == "PROCESSED", outcome.message
+    stamp = GRAINS[grain]
+    assert outcome.grain == stamp
+    (member,) = outcome.members
+    written = Path(member.path)
+    assert written.parent == root / "extracted" / stamp
+    assert written.is_file()
+    assert not path.exists()  # taken out of the landing folder
+    if packed:
+        assert (root / "_archive" / stamp / name).is_file()
+    else:
+        # a plain file with nothing to strip is moved, not copied: the dated folder holds it
+        assert written.read_text() == "broker_id,amount\nB1,10.25\n"
+
+
+def _csv_ctl_with(tmp_path: Path, old: str, new: str) -> list[str]:
+    spec = (SPECS / "zipdemo_csv_ctl.yaml").read_text().replace(old, new)
+    assert new in spec
+    folder = tmp_path / "zipdemo"
+    shutil.copytree(SOURCE, folder, ignore=shutil.ignore_patterns("zipdemo_*.yaml"))
+    (folder / "finance" / "spec.yaml").write_text(spec)
+    with pytest.raises(ConfigValidationError) as raised:
+        validate_configs([folder / "finance" / "spec.yaml"], catalog="framework_dev")
+    return raised.value.errors
+
+
+def test_the_zip_folder_and_the_raw_path_must_be_different_folders(tmp_path):
+    errors = _csv_ctl_with(tmp_path, "raw_path: csv_ctl/", "raw_path: inbound/")
+    assert any("must not hold the files the table reads" in e and "any names" in e for e in errors)
+
+
+@pytest.mark.parametrize("folder", ["_hidden", ".hidden", "../up", "a//b"])
+def test_a_zip_folder_cannot_be_hidden_or_leave_the_volume(tmp_path, folder):
+    errors = _csv_ctl_with(tmp_path, "    glob: ", f'    folder: "{folder}"\n    glob: ')
+    assert any(
+        "zip.folder is a folder of the volume that does not start with _" in e for e in errors
+    )
 
 
 ACK_SOURCE = EXAMPLES / "sources" / "ackdemo"
@@ -268,7 +366,7 @@ def test_every_acknowledgement_example_waits_then_takes_its_delivery(tmp_path, m
 
     if acks:
         (waiting,) = zip_ingest.unpack_zip(path, [config], NOW, {})
-        assert waiting.status == "WARNING" and all(
+        assert waiting.status == "FAILED" and all(
             a.upper() in waiting.message.upper() for a in acks
         )
         for ack in acks:

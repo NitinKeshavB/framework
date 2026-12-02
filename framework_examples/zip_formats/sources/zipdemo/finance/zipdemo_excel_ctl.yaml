@@ -12,7 +12,7 @@ data:                                       # REQUIRED. classification is requir
   classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
 source:
-  raw_path: excel_ctl/                      # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  raw_path: excel_ctl/                      # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<member>
   format: excel                             # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   header_rows: 1                            # REQUIRED for excel. 0 | 1
   data_address: "'Sheet1'!A1"               # REQUIRED for excel. Sheet and first cell

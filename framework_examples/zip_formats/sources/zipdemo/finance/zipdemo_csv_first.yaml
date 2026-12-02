@@ -12,7 +12,7 @@ data:                                       # REQUIRED. classification is requir
   classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
 source:
-  raw_path: csv_first/                      # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<zip>__<member>
+  raw_path: csv_first/                      # REQUIRED for a zip table. Members go to <raw_path>/<grain>/<member>
   format: csv                               # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   delimiter: ","                            # REQUIRED for csv and delimited. At most 3 characters, no quote
   header: true                              # optional. true (default) | false

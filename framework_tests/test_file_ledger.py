@@ -10,6 +10,7 @@ from lakeflow_framework.load_metrics import LEDGER_COLUMNS
 from lakeflow_framework.pipeline_metrics import (
     DETAIL_COLUMNS,
     DETAIL_SCHEMA,
+    SUM_BREAKDOWN_TYPE,
     apply_files,
     file_records,
     ledger_records,
@@ -94,8 +95,10 @@ def test_every_file_is_written_with_its_own_counts_and_the_batch() -> None:
     assert bad["status"] == "FAILED" and bad["rows_inserted"] == 0 and bad["rows_dropped"] == 8
     assert bad["rows_quarantined"] == 2
     assert bad["error_message"] == "blocked by fail rule(s): amount_positive"
-    assert first["error_message"] is None
-    assert len(DETAIL_SCHEMA.split(", ")) == len(DETAIL_COLUMNS)
+    assert first["error_message"] == ""
+    assert len(DETAIL_SCHEMA.replace(SUM_BREAKDOWN_TYPE, "STRUCT").split(", ")) == len(
+        DETAIL_COLUMNS
+    )
 
 
 def test_a_run_with_only_clean_files_stays_completed() -> None:

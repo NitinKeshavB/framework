@@ -141,6 +141,7 @@ resources:
               - "{{job.parameters.dry_run}}"
               - "{{job.parameters.confirm}}"
               - "{{job.parameters.on_fail}}"
+              - "{{job.run_id}}"
       environments:
         - environment_key: framework_env
           spec:

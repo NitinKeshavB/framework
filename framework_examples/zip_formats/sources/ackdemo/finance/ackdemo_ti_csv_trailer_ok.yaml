@@ -4,7 +4,7 @@
 #   inbound/TI_20261101060000NZ.csv.OK
 #
 # The file is copied without its trailer into <raw_path>/<grain>/ (the only case that copies);
-# the original goes to _unpacked/<grain>/. Count and amount total are checked after load.
+# the original goes to _archive/<grain>/. Count and amount total are checked after load.
 pipeline_id: ackdemo_ti_csv_trailer_ok      # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
 domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
 data_domain: ack_examples                   # REQUIRED. Identifier
