@@ -4,8 +4,9 @@ owner: ackdemo.owner@jll.com                # REQUIRED. Email; the default techn
 kind: sftp_files                            # REQUIRED. sftp_files | sharepoint_files | database (cloud_files is frozen)
 
 # Zips, plain files, and their .OK companions all land in <volume>/inbound/. The job takes a
-# delivery once its .OK files are there, waits (a WARNING row each run) until acknowledge.wait has
-# passed since the delivery arrived, and then fails it to _failed/.
+# delivery once its .OK files are there. Until then it stays in inbound/ and each run records it FAILED
+# (waiting); once acknowledge.wait has passed the delivery fails the job on every run, still in inbound/,
+# until the .OK arrives.
 raw_volume:                                 # REQUIRED for file kinds. schema is required; volume is optional
   schema: ackdemo_raw                       # REQUIRED. Identifier of the raw schema
   volume: landing                           # optional. Default volume for tables that name none. Identifier

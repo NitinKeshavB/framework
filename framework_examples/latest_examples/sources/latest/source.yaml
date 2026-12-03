@@ -1,0 +1,30 @@
+source_system: latest                      # REQUIRED. Equals the folder name
+domain: finance                             # REQUIRED. Identifier
+owner: latest.owner@example.com             # REQUIRED. Email; the default technical_owner of every table
+kind: sftp_files                            # REQUIRED. sftp_files | sharepoint_files | database
+
+# One delivery per example: every table of a delivery reads the same volume, and each example has its
+# own volume. A delivery that runs more than once a day gives yyyymmddhhmi date folders; once a day,
+# yyyymmdd. Waiting for a .OK is noticed on every run, so the acknowledged examples run every 30 minutes.
+raw_volume:
+  schema: latest_raw                        # REQUIRED. The schema the volumes are in
+
+deliveries:
+  regular:        {schedule: "0 0 6 * * ?"}
+  regular_ok:     {schedule: "0 0/30 * * * ?"}
+  footer_ok:      {schedule: "0 0/30 * * * ?"}
+  header_ok:      {schedule: "0 0/30 * * * ?"}
+  custom_ok:      {schedule: "0 0/30 * * * ?"}
+  zip_plain:      {schedule: "0 0 6 * * ?"}
+  zip_ctl:        {schedule: "0 0 6 * * ?"}
+  zip_ctl_ok:     {schedule: "0 0/30 * * * ?"}
+  zip_ok:         {schedule: "0 0/30 * * * ?"}
+  zip_footer_ok:  {schedule: "0 0/30 * * * ?"}
+  fmt_csv:        {schedule: "0 0 6 * * ?"}
+  fmt_delimited:  {schedule: "0 0 6 * * ?"}
+  fmt_text:       {schedule: "0 0 6 * * ?"}
+  fmt_fixed:      {schedule: "0 0 6 * * ?"}
+  fmt_json:       {schedule: "0 0 6 * * ?"}
+  fmt_parquet:    {schedule: "0 0 6 * * ?"}
+  fmt_avro:       {schedule: "0 0 6 * * ?"}
+  fmt_excel:      {schedule: "0 0 6 * * ?"}

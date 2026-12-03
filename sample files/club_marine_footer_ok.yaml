@@ -1,0 +1,79 @@
+# A plain csv delivered with a .OK and a footer line that carries the file's own recon.
+#
+#   inbound/CLUB_MARINE_20210131.csv      header, the rows, then the footer line:
+#                                           "CLUB MARINE   ","31/01/2021   ","27631  "
+#                                           (file name, business date, row count)
+#   inbound/CLUB_MARINE_20210131.csv.OK   the sender's "complete" signal (empty), the file name plus .OK
+#
+# The footer is read and left out of the data: the file is copied without it into <raw_path>/<grain>/
+# and the original goes to _archive/<grain>/. The row count in the footer must equal the data rows,
+# or the file is refused before anything loads. Padding inside the quotes is trimmed for the count.
+pipeline_id: ticlub_marine                   # REQUIRED. Starts with the source system name; unique; letters, digits, _
+domain: insurance                            # REQUIRED. Inherited from source.yaml when omitted
+data_domain: club_marine                     # REQUIRED. Identifier
+description: Club Marine policy extract, delivered as one csv with a .OK and a footer line holding its row count.
+team: insurance_squad                        # REQUIRED. Inherited from the folder or source.yaml when omitted
+technical_owner: your.name@allianz.com       # REQUIRED. Email
+layer: bronze
+delivery: daily                              # REQUIRED when source.yaml has more than one delivery
+data:
+  classification: confidential               # REQUIRED. internal | confidential | highly_confidential
+  pii: [pii_personal]                        # optional. The insured's name is in TIINAM
+
+source:
+  raw_path: club_marine/                     # REQUIRED. Folder inside the volume; files go to <raw_path>/<grain>/
+  format: csv
+  delimiter: ","
+  header: true                               # the first line names the columns
+  quote: double                              # the fields are in double quotes
+  escape: none                               # a quote inside a field is written twice, as in the date fields
+  schema_evolution: rescue                   # a column the sender adds is kept in _rescued_data
+  inbound:
+    glob: "CLUB_MARINE_*.csv"                # REQUIRED. The data file's name; it keeps its name
+    control:
+      where: inline                          # the recon is a line of the file itself
+      line: last                             # the footer line
+      count: 3                               # field 3 of the footer: the row count ("27631  ")
+      date: 2                                # field 2 is the business date ("31/01/2021   "): kept on the ledger and on every bronze row as load_business_date
+      date_format: dd/MM/yyyy                # optional, this is the default
+      name: 1                                # field 1 says which file this is
+      name_value: "CLUB MARINE"              # what it must say (trimmed, any case). Any other value fails the file. Set here, never in code
+      # no sum: the footer has none
+    acknowledge:
+      wait: 2h                               # wait up to 2h from arrival for CLUB_MARINE_20210131.csv.OK
+      # suffix: .OK is the default
+
+raw_to_bronze:
+  bronze: {schema: club_bronze, table: club_marine}
+  load_type: append
+  columns:                                   # all text: the sender pads values with spaces and writes dates as ="16/09/20"
+    - {name: TISTATE, type: string, description: "State name, padded to 25."}
+    - {name: TITTYPE, type: string, description: "Business type, such as *** NEW BUSINESS ***."}
+    - {name: TIPOLN, type: string, description: "Policy number."}
+    - {name: TIINAM, type: string, description: "Insured name.", pii: [pii_personal]}
+    - {name: TITFR5, type: string, description: "Term from, as a dd/mm/yy date wrapped in an Excel-style text formula."}
+    - {name: TITTO5, type: string, description: "Term to, in the same form as TITFR5."}
+    - {name: TIPRO5, type: string, description: "Processing date, in the same form as TITFR5."}
+    - {name: TIAGN2, type: string, description: "Agent number."}
+    - {name: TIPR1, type: string}
+    - {name: TIPR2, type: string}
+    - {name: TIPR3, type: string}
+    - {name: TIMAG, type: string}
+    - {name: TIADM, type: string}
+    - {name: TIGST1, type: string}
+    - {name: TIGST2, type: string}
+    - {name: TIGST3, type: string}
+    - {name: TIGSTA, type: string}
+    - {name: TIGSTM, type: string}
+    - {name: TISD1, type: string}
+    - {name: TISD2, type: string}
+    - {name: TISD3, type: string}
+    - {name: TICOMR, type: string}
+    - {name: TICOMA, type: string}
+    - {name: TICOMAGST, type: string}
+    - {name: TIPR123_75, type: string}
+  rules:
+    - {name: policy_present, expression: "TIPOLN IS NOT NULL AND length(trim(TIPOLN)) > 0"}
+  on_fail: quarantine                        # a bad row goes to quarantine, the file is WARNING and the job succeeds
+
+quarantine: {schema: club_quarantine}

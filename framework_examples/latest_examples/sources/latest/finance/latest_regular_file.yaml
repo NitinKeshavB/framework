@@ -1,0 +1,36 @@
+# 1. A REGULAR FILE. The common settings, and nothing else.
+#
+#   <volume>/sales/20261101/SALES_20261101.csv      the sender lands it (a date folder is a good habit)
+#
+# Auto Loader reads <volume>/<raw_path>/ and the date folders in it as files arrive. The job does not
+# move, rename or copy the file. It stays where it landed, and moves only if it fails (to _failed/).
+# raw_path may be any folder name, or left out when the files are in the volume itself.
+pipeline_id: latest_regular_file                                 # REQUIRED. Starts with the source system name; unique; letters, digits, _
+domain: finance                                                  # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: latest_examples                                     # REQUIRED. Identifier
+description: "A regular file: nothing to add."                   # optional. What the table holds; becomes the table comment, max 1024 characters
+team: finance_squad                                              # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: latest.owner@example.com                        # REQUIRED. Inherited from the source owner when omitted. Email
+delivery: regular                                                # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+data:                                                            # REQUIRED. classification is required; pii is optional
+  classification: internal                                       # REQUIRED. internal | confidential | highly_confidential
+
+source:                                                          # REQUIRED. The files: where they are, their format, and how they arrive
+  volume: regular_landing                                        # REQUIRED here (source.yaml names only the schema). A volume of the raw schema; create it first. a volume of the raw schema in source.yaml
+  raw_path: sales/                                               # optional for a regular file (any folder name; left out: the volume itself). REQUIRED with acknowledge or zip. optional. Any folder name
+  glob: "SALES_*.csv"                                            # optional for a regular file, REQUIRED with acknowledge or zip. File-name pattern (* and ?, any case): the data file, or the zip. the name of the file that lands
+  format: csv                                                    # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: ","                                                 # REQUIRED for csv and delimited. At most 3 characters, no '
+  header: true                                                   # optional. true (default) | false. csv and delimited
+
+raw_to_bronze:                                                   # REQUIRED. bronze, columns, rules, on_fail, load_type, primary_keys ...
+  bronze: {schema: latest_bronze, table: regular_file}           # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  load_type: append                                              # optional. append (default for files) | scd1 | scd2 | full_refresh
+  columns:                                                       # optional list. Each: name REQUIRED; type (default string), description, classification, pii optional
+    - {name: txn_id, type: string, description: "Transaction id."}                                                     # name REQUIRED; type string | int | bigint | double | decimal(p,s) | date | timestamp ...; description, classification, pii optional
+    - {name: amount, type: "decimal(18,2)", description: "Transaction amount."}
+  rules:                                                         # optional list. Each: name REQUIRED; expression REQUIRED (true for a good row); on_fail optional
+    - {name: txn_id_present, expression: "txn_id IS NOT NULL AND length(trim(txn_id)) > 0"}                            # name REQUIRED; expression REQUIRED: true for a good row, and null counts as a failure
+  on_fail: quarantine                                            # optional, needs rules. quarantine (default) | drop | warn: the file loads and is WARNING | fail: the file is blocked
+
+quarantine: {schema: latest_quarantine}                          # optional {schema, table, description}. Left out: no quarantine unless rules exist

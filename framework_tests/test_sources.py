@@ -252,7 +252,8 @@ def test_every_file_row_is_stamped_with_the_audit_columns(tmp_path: Path) -> Non
         "current_timestamp() AS _ingest_timestamp",
     )
     staged = _staged_select(spark)
-    assert staged[0] == "*" and staged[1] == f"'{batch_id()}' AS _batch_id" and len(staged) == 3
+    assert staged[0] == "*" and staged[1] == f"'{batch_id()}' AS _batch_id"
+    assert staged[2] == "CAST(_ingest_timestamp AS DATE) AS load_business_date" and len(staged) == 4
 
 
 def test_the_batch_id_is_one_value_for_the_whole_run() -> None:
@@ -296,6 +297,7 @@ def test_scd2_opens_a_version_only_when_the_data_changes(tmp_path: Path) -> None
         "_src_file_name",
         "_batch_id",
         "_ingest_timestamp",
+        "load_business_date",
     ]
     assert config.uses_auto_cdc
 
@@ -304,7 +306,7 @@ def test_delete_when_keeps_the_row_and_flags_it(tmp_path: Path) -> None:
     spec = _volume_spec(extra=SCD1 + "\n  delete_when: thing_id = 'x'")
     config, spark, pipelines = _build(tmp_path, spec)
     assert (
-        _staged_select(spark)[2]
+        _staged_select(spark)[3]
         == "coalesce(CAST((thing_id = 'x') AS BOOLEAN), false) AS _is_deleted"
     )
     assert "apply_as_deletes" not in pipelines.cdc[0]  # flagged, never removed
@@ -478,6 +480,7 @@ def test_a_snapshot_with_keys_keeps_a_removed_row_closed_instead_of_deleting_it(
         "_src_file_name",
         "_batch_id",
         "_ingest_timestamp",
+        "load_business_date",
     ]
     assert pipelines.kinds["framework_dev.db_bronze.things"] == "streaming_table"
     # Without keys there is nothing to follow a row by, so it is still replaced each run.

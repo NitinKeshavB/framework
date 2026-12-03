@@ -60,7 +60,7 @@ import time
 import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -168,6 +168,7 @@ class Member:
     recon_count: int | None = None
     recon_sum: str | None = None
     recon_line: str | None = None
+    business_date: str | None = None  # the control's business date, as YYYY-MM-DD
     # What the file itself held when it was checked against its control, before it was placed for the
     # pipeline: its row count and the sum of the control's sum column.
     verified_count: int | None = None
@@ -493,6 +494,37 @@ def _recon_values(
     return int(count), (str(total) if total is not None else None)
 
 
+def _business_date(
+    control: Control, fields: list[str], header: list[str] | None, what: str
+) -> str | None:
+    """The business date a control states, as YYYY-MM-DD, or None when the spec asks for none. A
+    value that is not a date in the format fails the delivery, naming it."""
+
+    if control.date is None:
+        return None
+    from lakeflow_framework.config import DATE_FORMAT, date_pattern
+
+    fmt = control.date_format or DATE_FORMAT
+    raw = _field(fields, header, control.date, what).strip().strip("\"'").strip()
+    try:
+        return datetime.strptime(raw, date_pattern(fmt)).date().isoformat()
+    except ValueError:
+        raise _Refused(f"{what} {control.date} is not a date written as {fmt}: {raw!r}") from None
+
+
+def _check_name(control: Control, fields: list[str], header: list[str] | None, what: str) -> None:
+    """Refuse a control that does not say it is the file this table expects."""
+
+    if control.name is None:
+        return
+    said = _field(fields, header, control.name, what).strip().strip("\"'").strip()
+    if said.casefold() != (control.name_value or "").strip().casefold():
+        raise _Refused(
+            f"{what} {control.name} says {said!r}, not {control.name_value!r}: this is not the "
+            "file this table expects"
+        )
+
+
 def _control_rows(
     raw: bytes, control: Control, name: str, config: PipelineConfig
 ) -> list[dict[str, str]]:
@@ -507,7 +539,7 @@ def _control_rows(
     if not lines:
         raise _Refused(f"control file {name} is empty")
     header = [column.strip() for column in lines[0]]
-    for wanted in (control.count, control.sum, control.file_column):
+    for wanted in (control.count, control.sum, control.file_column, control.date, control.name):
         if wanted is not None and wanted not in header:
             raise _Refused(f"control file {name} has no column {wanted}")
     rows = [
@@ -642,9 +674,10 @@ def _inline(config: PipelineConfig, member: Member, line: bytes, header: bytes) 
             config, header.decode("utf-8-sig", errors="replace").rstrip("\r\n"), delimiter
         )
     what = f"{control.line} line of {member.member}"
-    member.recon_count, member.recon_sum = _recon_values(
-        control, _fields(config, text, delimiter), names, what
-    )
+    fields = _fields(config, text, delimiter)
+    member.recon_count, member.recon_sum = _recon_values(control, fields, names, what)
+    _check_name(control, fields, names, what)
+    member.business_date = _business_date(control, fields, names, what)
     member.recon_line = text
 
 
@@ -1087,6 +1120,8 @@ def _extract_zip(
                 member.recon_count, member.recon_sum = _recon_values(
                     control, list(row.values()), list(row), what
                 )
+                _check_name(control, list(row.values()), list(row), what)
+                member.business_date = _business_date(control, list(row.values()), list(row), what)
             elif control.where == "inline":
                 member.recon_source = f"{control.line} line"
             members.append(member)
@@ -1435,6 +1470,7 @@ def describe_zip_files(dataflow: str, items: list[dict[str, Any]]) -> None:
                 # placed: the figures the control was matched against
                 item["recon_actual_count"] = item.get("rows_read")
                 item["recon_actual_sum"] = member.get("verified_sum")
+                item["load_business_date"] = member.get("business_date")
                 break
             else:
                 continue
@@ -1778,6 +1814,7 @@ def _member_rows(
             "recon_sum": member.recon_sum,
             "recon_actual_count": member.verified_count,
             "recon_actual_sum": member.verified_sum,
+            "load_business_date": member.business_date,
         }
         for member in outcome.members
         if outcome.status == "FAILED" and member.problem
@@ -1911,6 +1948,9 @@ def unpack_zips(
             ],
         ],
     )
+    for o in outcomes:
+        if o.status == "PROCESSED":
+            write_business_dates(spark, catalog, by_id[o.pipeline_id], o.members, now)
     write_ledger_rows(
         spark,
         catalog,
@@ -1973,6 +2013,34 @@ def detail_schema() -> str:
     return DETAIL_SCHEMA  # the recon columns are part of it
 
 
+def _cell(row: dict[str, Any], column: str) -> Any:
+    """A row's value for a ledger column. A business date the control did not give is the load day."""
+
+    if column == "load_business_date":
+        return row.get(column) or row.get("load_date")
+    return _decimal(row.get(column)) if column in _DETAIL_SUMS else row.get(column)
+
+
+def write_business_dates(
+    spark: Any, catalog: str, config: PipelineConfig, members: list[Member], now: datetime
+) -> None:
+    """Tell the pipeline each file's business date before it reads the file. The pipeline looks it up
+    by path as it stages the rows, so bronze says which business date a row is for. A file whose
+    control gave none is not written: its rows take the load day."""
+
+    rows = [
+        (config.pipeline_id, plain_path(m.path), date.fromisoformat(m.business_date), now)
+        for m in members
+        if m.business_date
+    ]
+    if not rows:
+        return
+    meta = f"{require_catalog(catalog)}.framework_meta"
+    spark.createDataFrame(
+        rows, "dataflow STRING, path STRING, business_date DATE, recorded_at TIMESTAMP"
+    ).write.mode("append").saveAsTable(f"{meta}.business_dates")
+
+
 def write_rows(spark: Any, catalog: str, rows: list[dict[str, Any]]) -> None:
     """Append these rows to ``ledger_detail``: the hook's columns and the recon columns."""
 
@@ -1981,13 +2049,7 @@ def write_rows(spark: Any, catalog: str, rows: list[dict[str, Any]]) -> None:
     from lakeflow_framework.pipeline_metrics import DETAIL_COLUMNS
 
     columns = DETAIL_COLUMNS
-    records = [
-        tuple(
-            detail_value(c, _decimal(row.get(c)) if c in _DETAIL_SUMS else row.get(c))
-            for c in columns
-        )
-        for row in rows
-    ]
+    records = [tuple(detail_value(c, _cell(row, c)) for c in columns) for row in rows]
     meta = f"{require_catalog(catalog)}.framework_meta"
     spark.createDataFrame(records, detail_schema()).write.mode("append").saveAsTable(
         f"{meta}.ledger_detail"
@@ -2012,6 +2074,7 @@ _FAILURE_COLUMNS = (
     "recon_actual_count",
     "recon_actual_sum",
     "sum_breakdown",
+    "load_business_date",
 )
 
 
@@ -2019,13 +2082,7 @@ def _records(rows: list[dict[str, Any]], extra: tuple[str, ...] = ()) -> list[tu
     from lakeflow_framework.pipeline_metrics import DETAIL_COLUMNS
 
     columns = (*DETAIL_COLUMNS, *extra)
-    return [
-        tuple(
-            detail_value(c, _decimal(row.get(c)) if c in _DETAIL_SUMS else row.get(c))
-            for c in columns
-        )
-        for row in rows
-    ]
+    return [tuple(detail_value(c, _cell(row, c)) for c in columns) for row in rows]
 
 
 def update_failed_files(spark: Any, catalog: str, rows: list[dict[str, Any]]) -> None:
@@ -2048,6 +2105,7 @@ def update_failed_files(spark: Any, catalog: str, rows: list[dict[str, Any]]) ->
 
 
 _DETAIL_ONLY = (
+    "load_business_date",
     "src_object",
     "recon_where",
     "recon_source",
@@ -2231,7 +2289,9 @@ def _verified_figures(members: list[Member]) -> dict[str, Any]:
         return {}
     wanted = [m for m in checked if m.recon_count is not None]
     sums = [m for m in checked if m.recon_sum is not None and m.verified_sum is not None]
+    dates = [m.business_date for m in members if m.business_date]
     return {
+        "load_business_date": max(dates) if dates else None,
         "recon_count": sum(m.recon_count for m in wanted) if wanted else None,
         "recon_actual_count": sum(m.verified_count for m in checked),
         "recon_sum": sum((Decimal(m.recon_sum) for m in sums), Decimal(0)) if sums else None,
@@ -2522,6 +2582,7 @@ def reconcile(
             "recon_sum": member.recon_sum,
             "recon_actual_count": actual_count,
             "recon_actual_sum": totals.get(member.path) if member.recon_sum is not None else None,
+            "load_business_date": member.business_date,
         }
         if row is None:
             rows.append(
@@ -2641,6 +2702,8 @@ def _parent_figures(rows: list[dict[str, Any]]) -> dict[str, Any]:
     for key in ("recon_sum", "recon_actual_sum"):
         found = [Decimal(str(r[key])) for r in rows if r.get(key) is not None]
         figures[key] = sum(found, Decimal(0)) if found else None
+    dates = [str(r["load_business_date"]) for r in rows if r.get("load_business_date")]
+    figures["load_business_date"] = max(dates) if dates else None
     return figures
 
 
@@ -2985,6 +3048,8 @@ def prepare_backfill(
         stale = [p for p in _earlier_members(root, name, config.pipeline_id) if p not in kept]
         if not dry_run:
             _drop_parked(config, [*kept, *stale])
+        if not dry_run:
+            write_business_dates(spark, catalog, config, members, now)
         plans.append(Reprocess(path, name, grain, members, stale))
     if not dry_run:
         rows = [

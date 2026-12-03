@@ -9,6 +9,8 @@ flowchart LR
   gen --> real["Move pattern into framework_ingestion"]
 ```
 
+**Start with [latest_examples](latest_examples/README.md).** It is one spec for each way a file can arrive, in the shortest form the spec allows (`glob`, `acknowledge` and `control` under `source`): a regular file, with a `.OK`, with a footer or header recon line, with an acknowledgement that is not `.OK`, a zip, a zip with control files, with a `.ctl.ok` for each, with one `.OK`, and a zip whose files carry a recon line. Each spec's opening comment shows the files that land and what the job does. `framework_tests/test_latest_examples.py` validates and generates every one.
+
 [zip_formats](zip_formats/README.md) holds one spec per file format (csv, delimited, text, fixed width, json, parquet, avro, excel) and recon style for files that arrive inside zips: a control file per data file, one manifest control file, the first or last line of the file, or none. Its `ackdemo` source adds one spec per acknowledgement and plain-file combination: a `<zip name>.OK` beside a zip, a `<file name>.OK` beside a plain file, a custom suffix, a zip with neither, and plain files (`TI_*.csv`, fixed width, parquet) with and without a `.OK` or a trailer. Each spec's opening comment shows the files that land in `inbound/` and how to use it, including `quote`, `escape`, and `escape_any` (left unset, so the reader keeps its default). It is not deployed; `framework_tests/test_zip_examples.py` validates, generates and unpacks every one.
 
 Platform flow and kinds: [Lucidchart](https://lucid.app/lucidchart/4713f75e-9ce7-407b-a31c-5444a17b9ec9/edit) · [root README](../README.md).

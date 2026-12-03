@@ -87,7 +87,10 @@
         "header": { "type": "boolean" },
         "header_rows": { "type": "integer", "enum": [0, 1] },
         "data_address": { "type": "string" },
-        "path_glob": { "type": "string" },
+        "path_glob": { "type": "string", "description": "The older name of glob, for a plain table." },
+        "glob": { "type": "string", "description": "The name of the file that lands, for every file table: the data file of a plain table (TI_*.csv), or the zip of a zip table (ABS_*.zip). A pattern: * and ?, matched in any case." },
+        "acknowledge": { "$ref": "#/$defs/acknowledge", "description": "Wait for a companion file (<file name>.OK) before taking the file. Add it to any file table; nothing else changes." },
+        "control": { "$ref": "#/$defs/control", "description": "Where the file's recon is: a line of the file (inline) or a control file in the zip (file). Left out, the rows loaded are the recon." },
         "multiline": { "type": "boolean" },
         "file_events": { "type": "boolean" },
         "expect_file": { "type": "boolean" },
@@ -110,7 +113,7 @@
           "type": "object",
           "description": "The table's files arrive inside zips in <volume>/<folder>/. The job extracts them into <raw_path>/<grain>/ before the pipeline and reconciles them after. Append loads only; do not set path_glob.",
           "additionalProperties": false,
-          "required": ["glob", "members"],
+          "required": ["members"],
           "properties": {
             "glob": { "type": "string", "pattern": "\\.[zZ][iI][pP]$", "description": "The zips' file names, e.g. ABS_*.zip." },
             "members": { "type": "string", "description": "This table's files in a zip, e.g. ABS_{token}.dat. {token} pairs a file with its control file." },
@@ -125,9 +128,8 @@
           "type": "object",
           "description": "The table's plain (not zipped) files land in <volume>/<folder>/ and the job moves each into <raw_path>/<grain>/ before the pipeline, once its recon line and acknowledgement allow. Append loads only; do not set path_glob or zip.",
           "additionalProperties": false,
-          "required": ["glob"],
           "properties": {
-            "glob": { "type": "string", "description": "The data files' names, e.g. TI_*AU.csv. Not a .zip, no {token}." },
+            "glob": { "type": "string", "description": "The data files' names, e.g. TI_*AU.csv. Not a .zip, no {token}. May be set as source.glob." },
             "folder": { "type": "string", "default": "inbound", "description": "Folder of the volume the files land in. Must not start with _ or hold the files the table reads." },
             "grain": { "type": "string", "enum": ["day", "minute", "month"], "default": "day", "description": "The date folder under raw_path." },
             "on_fail": { "type": "string", "enum": ["continue", "block_zip"], "default": "continue" },
@@ -234,6 +236,10 @@
         "sum": { "type": ["string", "integer"], "description": "The total to check, as count. Needs sum_column." },
         "sum_column": { "type": "string", "description": "The declared bronze column summed for sum. A data file without it fails the whole delivery before anything loads." },
         "delimiter": { "type": "string", "description": "Separator of the control record. Defaults to the table's delimiter." },
+        "date": { "type": ["string", "integer"], "description": "The business date the control states: a control header name, or a field number from 1 of an inline line. Kept on the ledger as business_date. A value that is not a date in date_format fails the delivery." },
+        "date_format": { "type": "string", "default": "dd/MM/yyyy", "description": "How date is written: dd, MM and yyyy (or yy), then HH, mm, ss if a time follows it, with any separator. Only the date is kept. Needs date." },
+        "name": { "type": ["string", "integer"], "description": "A field of the control that says which file it is, as count. Needs name_value." },
+        "name_value": { "type": "string", "description": "What name must say (trimmed, any case). A control that says otherwise fails the delivery." },
         "next_run": { "type": "string", "enum": ["proceed", "hold"], "default": "proceed", "description": "hold: while a delivery's latest row is FAILED, take no other delivery for this table." }
       }
     },

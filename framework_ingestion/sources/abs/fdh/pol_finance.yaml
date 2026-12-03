@@ -1,0 +1,100 @@
+# POLISY finance extract: one csv whose FIRST line is the recon, then the column header, then the rows.
+#
+#   <volume>/inbound/POLISY_FINANCE_20261029.csv       line 1: RECORD_TYPE,FILE_HEADER,SOURCE_SYSTEM_ID,POLISY,RUN_DATE,20260205,
+#                                                                TRANSACTION_COUNT,145,TRANSACTION_TOTAL,-6740.77,
+#                                                                FILE_CREATION_DATETIME,2026-10-29-20.37.57   ,,,,
+#                                                      line 2: SOURCE_TABLE,BATC_CMPNY,... (the column header)
+#                                                      lines 3+: the transactions
+#   <volume>/inbound/POLISY_FINANCE_20261029.csv.OK    the sender's "complete" signal (empty): the file name plus .OK
+#
+# Fields of line 1, counting from 1:   4 POLISY (who sent it)   8 row count   10 amount total
+#                                      12 creation date and time (the business date)
+#
+# The recon line is read and left out of the copy the pipeline loads. The file exactly as the sender wrote it,
+# line 1 included, goes to _archive/<date>/ under its own name. The row count must equal the data rows and
+# the total the sum of AMOUNT (to 5 decimal places), or the file is refused before anything loads.
+# Change glob to the real file name.
+pipeline_id: abs_pol_finance                                     # REQUIRED. Starts with the source system name; unique; letters, digits, _
+domain: finance                                                  # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: policy_transactions                                 # REQUIRED. Identifier
+description: POLISY finance transactions, one csv per run with its recon on the first line. # optional. What the table holds; becomes the table comment, max 1024 characters
+team: finance_squad                                              # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: nitinkeshav.bolla@allianz.com                   # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                                                    # optional. bronze (the only layer)
+delivery: pol_daily                                              # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+data:                                                            # REQUIRED. classification is required; pii is optional
+  classification: confidential                                   # REQUIRED. internal | confidential | highly_confidential
+
+source:                                                          # REQUIRED. The files: where they are, their format, and how they arrive
+  volume: pol_extract                                            # REQUIRED here (source.yaml names only the schema). A volume of the raw schema; create it first
+  raw_path: polisy_finance/                                      # optional for a regular file (any folder name; left out: the volume itself). REQUIRED with acknowledge or zip
+  glob: "POLISY_FINANCE_*.csv"                                   # optional for a regular file, REQUIRED with acknowledge or zip. File-name pattern (* and ?, any case): the data file, or the zip
+  format: csv                                                    # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: ","                                                 # REQUIRED for csv and delimited. At most 3 characters, no '
+  header: true                                                   # optional. true (default) | false. csv and delimited
+  schema_evolution: rescue                                       # optional, rescue. rescue | add_new_columns | fail | none: what a column the table does not have does
+  control:                                                       # optional. Where the recon is. Left out: where none (the rows loaded are the recon)
+    where: inline                                                # REQUIRED within control. file (a control file in the zip) | inline (a line of the file) | none
+    line: first                                                  # REQUIRED if where is inline. first | last
+    count: 8                                                     # REQUIRED unless where is none. file: a header name. inline: a field number from 1, or a header name
+    sum: 10                                                      # optional; needs sum_column. Same form as count
+    sum_column: AMOUNT                                           # needed with sum. A column declared under raw_to_bronze.columns
+    date: 12                                                     # optional. The business date, same form as count. Kept as load_business_date (ledger and bronze)
+    date_format: yyyy-MM-dd-HH.mm.ss                             # optional, dd/MM/yyyy. dd, MM, yyyy (or yy), HH, mm, ss with any separator; only the date is kept
+    name: 4                                                      # optional. A field that says which file this is, same form as count. Needs name_value
+    name_value: POLISY                                           # needed with name. What it must say (trimmed, any case); another value fails the file
+  acknowledge:                                                   # optional. Wait for <file name>.OK before taking the file. Left out: nothing waits
+    wait: 2h                                                     # REQUIRED. <n>s | <n>m | <n>h | <n>d, n > 0 (30m, 2h, 1d), counted from the file's arrival
+
+raw_to_bronze:                                                   # REQUIRED. bronze, columns, rules, on_fail, load_type, primary_keys ...
+  bronze: {schema: abs_bronze, table: pol_finance}               # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  load_type: append                                              # optional. append (default for files) | scd1 | scd2 | full_refresh
+  columns:                                                       # optional list. Each: name REQUIRED; type (default string), description, classification, pii optional
+    - {name: SOURCE_TABLE, type: string, description: "Source table the transaction came from, such as MTRN41."}       # name REQUIRED; type string | int | bigint | double | decimal(p,s) | date | timestamp ...; description, classification, pii optional
+    - {name: BATC_CMPNY, type: string}
+    - {name: BATC_BRCH, type: string}
+    - {name: BATC_ACC_YR, type: string}
+    - {name: BATC_ACC_MTH, type: string}
+    - {name: BATC_BATCH_TYP, type: string}
+    - {name: BATC_BATCH, type: string}
+    - {name: SEARCH_KEY, type: string}
+    - {name: POLY_CMPNY, type: string}
+    - {name: POLY_BRCH, type: string}
+    - {name: POLY_POLCY, type: string, description: "Policy number."}
+    - {name: POLY_TYP, type: string}
+    - {name: POLY_CNOTE, type: string}
+    - {name: POLY_REMAINDER, type: string}
+    - {name: CLAIM_KEY, type: string}
+    - {name: ACCOUNT_KEY, type: string}
+    - {name: RISK_NO, type: string}
+    - {name: TRAN_NO, type: string}
+    - {name: SUB_CLASS, type: string}
+    - {name: RISK_CLASS, type: string}
+    - {name: PRODUCT_CODE, type: string}
+    - {name: BRANCH, type: string}
+    - {name: RISK_STATE, type: string}
+    - {name: DATE_EFFECTIVE, type: string}
+    - {name: DATE_EXPIRY, type: string}
+    - {name: COMPONENT, type: string, description: "Amount component, such as CASH_AMT."}
+    - {name: AMOUNT, type: string, description: "Transaction amount. Added up and compared with TRANSACTION_TOTAL on line 1 of the file."}
+    - {name: AGENT_KEY, type: string}
+    - {name: CASH_KEY, type: string}
+    - {name: TRAN_TYPE, type: string}
+    - {name: ENDORSEMENT_TYPE, type: string}
+    - {name: RI_METHOD, type: string}
+    - {name: RI_WOC_NO, type: string}
+    - {name: AUDIT_TERM, type: string}
+    - {name: AUDIT_TIMESTAMP, type: string, description: "When the transaction was written in the source, as text."}
+    - {name: RUN_DATE, type: string, description: "Run date of the extract, as MM/dd/yyyy text."}
+    - {name: RUN_NUMBER, type: string}
+    - {name: COMPANY, type: string}
+    - {name: GL_CMPNY, type: string}
+    - {name: GL_SUB_CLASS, type: string}
+    - {name: CHRG_TYP1, type: string}
+    - {name: CHRG_TYP2, type: string}
+    - {name: CLAIM_YEAR_IND, type: string}
+  rules:                                                         # optional list. Each: name REQUIRED; expression REQUIRED (true for a good row); on_fail optional
+    - {name: policy_present, expression: "POLY_POLCY IS NOT NULL AND length(trim(POLY_POLCY)) > 0"}                    # name REQUIRED; expression REQUIRED: true for a good row, and null counts as a failure
+  on_fail: quarantine                                            # optional, needs rules. quarantine (default) | drop | warn: the file loads and is WARNING | fail: the file is blocked
+
+quarantine: {schema: abs_quarantine}                             # optional {schema, table, description}. Left out: no quarantine unless rules exist

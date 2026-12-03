@@ -1,0 +1,196 @@
+# BPC zip with a .ctl per data file. The green signal is a .ctl.ok per control file, beside the zip.
+#
+#   <zip.folder>/BCAB_GRP_SI3_260926_02200.zip     the delivery (name matched in any case)
+#     BCAB_GRP_SI3_260926_02200.dat                data. {token} is the stamp after BCAB_GRP_ (SI3_260926_02200)
+#     BCAB_GRP_SI3_260926_02200.ctl                FS|DLV_DATE|DLV_NO|P_DLV_NO|RECSUM|RECCOUNT
+#   <zip.folder>/BCAB_GRP_SI3_260926_02200.ctl.ok  the sender's "complete" signal (empty): the control file's name plus .ok. Never inside the zip
+#
+# The names above are the real UAT delivery. glob, members and control.file must match them: a
+# zip whose name the glob does not match is never picked up (the ledger records it as "not matched"
+# with the glob it was checked against), and a zip whose members the pattern does not match is moved
+# to _failed/ ("no file matches ...; the zip holds ...").
+#
+# How to use the options on a zip:
+#   acknowledge set     wait for the .OK named by acknowledge.of: <zip name>.OK (delivery, the default) or one
+#                       <control file name>.OK per control file (control). WARNING until wait, then FAILED and the zip goes to _failed/
+#   acknowledge omitted load as soon as the zip is there. A backfill never waits for .OK
+#   control.where file  one control file per data file, paired by {token}. Count and sum are checked
+#                       before the data file is placed for the pipeline. A miss loads nothing
+#   control.where none  no sender figure. The recon recorded later is the row count
+#   sum_column string   the values are cast to decimal for the sum only; the column is still written as text
+#   names               zip, member, and control-file patterns match in any case
+#   rules, on_fail, schema_evolution, quarantine
+#                       the same keys as a normal table (see abs_tax.yaml). Default quarantine table is
+#                       <bronze table>_qrntn. on_fail is quarantine | drop | warn | fail
+#
+# RECCOUNT must equal the data rows and RECSUM the sum of TWBTRG. A .dat without TWBTRG fails the
+# whole zip before anything is written.
+spec_version: 1
+pipeline_id: cm_demo_tax             # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
+domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: gl_accounting                   # REQUIRED. Identifier
+description: BPC general ledger extract delivered as a zip with a .ctl per data file, all columns as text.
+team: finance_squad                         # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: nitinkeshav.bolla@allianz.com      # REQUIRED. Inherited from the source owner when omitted. Email
+layer: bronze                               # optional. bronze (the only layer)
+# job_name and requested_by are left out: the job is abs_zip_tax_evening (<source>_<delivery>) and
+# requested_by is the folder this spec is in (fdh). Setting either to anything else is refused.
+delivery: cm_daily                       # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+data:                                       # REQUIRED. classification is required; pii is optional
+  classification: internal                  # REQUIRED. internal | confidential | highly_confidential
+
+source:                                     # REQUIRED. The files: format and its settings
+  # Three names, all chosen by the team. Create the volume, and the zip folder inside it, before the
+  # first run; the extract folder and the date folders below it are created by the job.
+  #   volume            REQUIRED here: source.yaml names the schema (abs_raw) only. Do not reuse
+  #                     tax_source_extract: that table reads the whole volume.
+  #   zip.folder        where the sender puts the zips and their .OK files (below)
+  #   raw_path          where the extracted files go: <raw_path>/<grain>/<member>
+  # zip.folder and raw_path must be different folders. "inbound" is only what zip.folder is called
+  # when you do not set it.
+  volume: cm_extract
+  raw_path: unpacked/              # REQUIRED for a zip table. Any folder name except one starting with _ or .
+  format: csv                         # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: "|"                            # REQUIRED for csv and delimited. At most 3 characters, no quote
+  header: true                              # optional. true (default) | false
+  schema_evolution: rescue
+
+  # optional, not set here:
+  #   volume: a volume of the raw schema
+  #   expect_file: true | false (default true on a schedule)
+  #   max_files_per_trigger: integer > 0
+  #   file_events: true | false (default false)
+  #   infer_schema: typed | strings (only with no declared columns)
+  zip:                                      # optional. Each delivery is a zip. Needs glob and members; also control, acknowledge, folder, grain, on_fail. Not with inbound
+    folder: inbound                         # optional. Any folder of the volume (a/b is fine); default inbound. Not starting _ or .
+    glob: "BCAB_GRP_*.zip"                  # REQUIRED. The zip's name; matched in any case. Takes SI3 and SI5 deliveries
+    members: "BCAB_GRP_*.dat"         # REQUIRED. {token} pairs each .dat with its .ctl
+    on_fail: block_zip                      # optional. continue (default) | block_zip: one failed file takes the whole zip out
+    control:                                # optional. Here: one control file per data file
+      where: file                           # REQUIRED within control. file | inline | none
+      file: "BCAB_GRP_*.ctl"          # REQUIRED if where=file; not allowed otherwise. {token} pairs it with its data file
+      count: RECCOUNT                       # REQUIRED if where=file or inline. Header name (file); field number or header (inline). header name in the .ctl
+      sum: RECSUM                           # optional; needs sum_column. Same form as count. header name in the .ctl
+      sum_column: TWBTRG                    # needed with sum. A column declared under raw_to_bronze.columns. NUM(15,2) amount summed against RECSUM. Must be in every .dat
+      delimiter: "|"                        # optional. Splits the control file or line. At most 3 characters
+      # optional, not set here:
+      #   file_column: control header holding the data file name
+      #   next_run: proceed | hold (default proceed)
+    acknowledge:                            # optional. Leave out and nothing waits
+      of: control                           # optional. delivery (default: <zip name>.OK) | control (<control file name>.OK, such as X.ctl.ok)
+      wait: 1m                             # REQUIRED. From the zip's arrival: <n>s|m|h|d (30m, 2h, 1d). Short, for testing
+      # optional, not set here:
+      #   suffix: the companion file's ending (default .OK), matched in any case
+    # optional, not set here:
+    #   grain: day | minute | month (default from the delivery schedule)
+
+raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
+  bronze:
+    schema: abs_bronze               # default is <source>_bronze
+    table: gl_tax_zip               # default is the pipeline_id. Not gl_tax: abs_tax already writes it
+  # How rows are taken: append (append) | scd1 (upsert on primary_keys) | scd2 (keep history)
+  # | full_refresh (database tables). Omitted: append for files.
+  load_type: append
+  # Descriptions are drafted from the column names, SAP-style field naming, and the values in
+  # BCAB_GRP_SI3_260927_02201.dat (162,162 rows): 42 columns are never populated in it. They have not
+  # been confirmed by the data owner. Check them, and the "not documented here" ones, before use.
+  columns:                                  # every column of the .dat, as text. TWBTRG is summed against RECSUM
+    - {name: SALES_UNIT, type: string, description: "Sales unit code in the sales hierarchy. One value in the sample (V-A0000)."}
+    - {name: SALES_CENTER, type: string, description: "Sales centre code in the sales hierarchy. One value in the sample (GSTAALDM)."}
+    - {name: SALES_AREA, type: string, description: "Sales area code in the sales hierarchy. One value in the sample (VBRAALDM)."}
+    - {name: DIRECTORATE, type: string, description: "Directorate code in the sales hierarchy. One value in the sample (DIRALLDM)."}
+    - {name: DIVISION, type: string, description: "Division code in the sales hierarchy. One value in the sample (DIVALLDM)."}
+    - {name: HEADQUARTERS, type: string, description: "Headquarters level of the sales hierarchy. One value in the sample (BPC)."}
+    - {name: PRODUCT_CODE, type: string, description: "Product code of the policy line. Three values in the sample: ADMOT, RMOMP, RHHMP."}
+    - {name: RISK_STATE, type: string, description: "State or territory of the risk, such as NSW, ACT, WA, QLD, VIC, TAS. Eight values in the sample."}
+    - {name: BANK_CODE, type: string, description: "Bank account as BSB-account number. Populated on some rows only. Financial data: consider a pii_finance tag."}
+    - {name: PROJECTION, type: string, description: "Projection indicator, F or B in the sample. What each code means is not documented here."}
+    - {name: DATE_OF_LOSS, type: string, description: "Date of loss as YYYYMMDD text. Populated on some rows only."}
+    - {name: LOCAL_SPARE_1, type: string, description: "Spare field 1 for local use. Never populated in the sample file."}
+    - {name: LOCAL_SPARE_2, type: string, description: "Spare field 2 for local use. Never populated in the sample file."}
+    - {name: LOCAL_SPARE_3, type: string, description: "Spare field 3 for local use. Never populated in the sample file."}
+    - {name: LOCAL_SPARE_4, type: string, description: "Spare field 4 for local use. Never populated in the sample file."}
+    - {name: LOCAL_SPARE_5, type: string, description: "Spare field 5 for local use. Never populated in the sample file."}
+    - {name: LOCAL_SPARE_6, type: string, description: "Spare field 6 for local use. Never populated in the sample file."}
+    - {name: LOCAL_SPARE_7, type: string, description: "Spare field 7 for local use. Never populated in the sample file."}
+    - {name: LOCAL_SPARE_8, type: string, description: "Spare field 8 for local use. Never populated in the sample file."}
+    - {name: LOCAL_SPARE_9, type: string, description: "Spare field 9 for local use. Never populated in the sample file."}
+    - {name: LOCAL_SPARE_10, type: string, description: "Spare field 10 for local use. Never populated in the sample file."}
+    - {name: FS_MANDT, type: string, description: "Client of the source ledger system. One value in the sample (0710), the same as FS in the control file."}
+    - {name: FS_BUKRS, type: string, description: "Company code of the posting. One value in the sample (01BC)."}
+    - {name: BUDAT, type: string, description: "Posting date as YYYYMMDD text."}
+    - {name: BUPER, type: string, description: "Posting period as YYYYMM text. One value in the sample (202609)."}
+    - {name: BELDAT, type: string, description: "Document date as YYYYMMDD text."}
+    - {name: BEC_ERKENNUNG1, type: string, description: "Business event key 1: the process, such as BILLING, DEBT DEFERRAL, ISSUING PREMIUM, NB TAKEUP, NB RELEASE, CANCEL DEBT DEFERRAL."}
+    - {name: BEC_ERKENNUNG2, type: string, description: "Business event key 2: the amount component, such as ESL FSL, GST, STAMP DUTY, PREMIUM, RI PREMIUM, RECOURSE."}
+    - {name: BEC_ERKENNUNG3, type: string, description: "Business event key 3: CY or PY in the sample, likely current year or prior year."}
+    - {name: BEC_ERKENNUNG4, type: string, description: "Business event key 4. Never populated in the sample file."}
+    - {name: BEC_ERKENNUNG5, type: string, description: "Business event key 5. One value in the sample (DIRECT), likely direct business."}
+    - {name: BEC_ERKENNUNG6, type: string, description: "Business event key 6. Never populated in the sample file."}
+    - {name: BEC_ERKENNUNG7, type: string, description: "Business event key 7: a cover or product class, such as CP, TP, CCI, DILAN, DIHOM, TPPDI."}
+    - {name: BEC_ERKENNUNG8, type: string, description: "Business event key 8. Never populated in the sample file."}
+    - {name: BEC_ERKENNUNG9, type: string, description: "Business event key 9: SE, CA or QU in the sample. Meaning not documented here."}
+    - {name: BEC_ERKENNUNG10, type: string, description: "Business event key 10. Never populated in the sample file."}
+    - {name: FS_SITEM, type: string, description: "Financial statement item. Never populated in the sample file."}
+    - {name: FS_LDGRP1, type: string, description: "Ledger group. Never populated in the sample file."}
+    - {name: FS_SUB_ACCT, type: string, description: "Sub-account. Never populated in the sample file."}
+    - {name: FS_VBUND1, type: string, description: "Trading partner 1. AA1 or AB1 in the sample."}
+    - {name: FS_LKZ, type: string, description: "Country key. Never populated in the sample file."}
+    - {name: FMK1, type: string, description: "Free-use key 1. Never populated in the sample file."}
+    - {name: FMK2, type: string, description: "Free-use key 2. Never populated in the sample file."}
+    - {name: PRODSCHL, type: string, description: "Product key. Seven codes in the sample, such as KK, KH, EH, HH, HP, WS."}
+    - {name: VMK, type: string, description: "Free-use key. Never populated in the sample file."}
+    - {name: MAY, type: string, description: "Year-like value: 0000, 2025 or 2026 in the sample. Meaning not documented here."}
+    - {name: CSG, type: string, description: "RET or SMC in the sample. Meaning not documented here."}
+    - {name: BKTXT, type: string, description: "Document header text, built as ABS_<process>_<component> and cut at 25 characters."}
+    - {name: SGTXT, type: string, description: "Line item text, usually 'Premium invoice <invoice number>', otherwise a short reference code."}
+    - {name: FS_ZUONR, type: string, description: "Assignment reference of the posting, such as a batch or document reference."}
+    - {name: HWBTRG, type: string, description: "Amount in local currency as signed, zero-padded text (+000000000000.00). Always zero in the sample."}
+    - {name: TWBTRG, type: string, description: "Amount in transaction currency as signed, zero-padded text (+000000000008.80). Summed and reconciled against RECSUM in the control file."}
+    - {name: FS_WAERS, type: string, description: "Currency key. One value in the sample (AUD)."}
+    - {name: FS_MWSKZ, type: string, description: "Tax code. Never populated in the sample file."}
+    - {name: FS_BLNR1, type: string, description: "Document identifier: 'Z ' followed by a UUID."}
+    - {name: ZJAHR, type: string, description: "Year, 2023 to 2026, or 0000 when not set."}
+    - {name: SCHDJAHR, type: string, description: "Year: 0000 or 2026 in the sample. Meaning not documented here."}
+    - {name: SNR, type: string, description: "Source invoice number (BC plus ten digits). Also appears in XBLNR and in SGTXT."}
+    - {name: WERBERNR, type: string, description: "Likely the agent or sales representative number. Always 0000000 in the sample."}
+    - {name: RECONCIL_1, type: string, description: "Reconciliation key 1, a short code such as V VLFO, V VCFO, VTLB, V VZFO."}
+    - {name: RECONCIL_2, type: string, description: "Reconciliation key 2. One value in the sample (ITMP)."}
+    - {name: LZBKZ, type: string, description: "Central bank indicator. Never populated in the sample file."}
+    - {name: ABPER, type: string, description: "Accounting period as a month number: 08 or 09 in the sample."}
+    - {name: XBLNR, type: string, description: "Reference document number. The same as SNR in the rows checked."}
+    - {name: XREF2, type: string, description: "Reference key 2. Never populated in the sample file."}
+    - {name: XREF1, type: string, description: "Reference key 1. Never populated in the sample file."}
+    - {name: ZZONR, type: string, description: "Assignment number. Never populated in the sample file."}
+    - {name: LOB, type: string, description: "Line of business. Never populated in the sample file."}
+    - {name: BELNR, type: string, description: "Document number. Never populated in the sample file."}
+    - {name: BUPLA, type: string, description: "Business place. One value in the sample (AUS)."}
+    - {name: FS_ZLSCH, type: string, description: "Payment method. Never populated in the sample file."}
+    - {name: FS_ZTERM, type: string, description: "Payment terms. Never populated in the sample file."}
+    - {name: WITHTAX_IDENT1, type: string, description: "Withholding tax identifier. Never populated in the sample file."}
+    - {name: WT_QSSHH, type: string, description: "Withholding tax base amount as signed, zero-padded text. Always zero in the sample."}
+    - {name: XMWST, type: string, description: "Calculate-tax-automatically flag. Never populated in the sample file."}
+    - {name: XREF3, type: string, description: "Reference key 3, a code such as AALMVE00032523."}
+    - {name: VATDATE, type: string, description: "Tax reporting date. Always 10101 in the sample, which looks like a placeholder."}
+    - {name: FS_KOSTL, type: string, description: "Cost centre. Never populated in the sample file."}
+    - {name: DCH, type: string, description: "Purpose not documented here. Never populated in the sample file."}
+    - {name: GSA, type: string, description: "Purpose not documented here. Never populated in the sample file."}
+    - {name: GSAKAT, type: string, description: "Purpose not documented here. Never populated in the sample file."}
+    - {name: HBKID, type: string, description: "House bank identifier. Never populated in the sample file."}
+    - {name: KURSF, type: string, description: "Exchange rate. Never populated in the sample file."}
+    - {name: FS_IC_BUKRS, type: string, description: "Inter-company company code. Never populated in the sample file."}
+    - {name: FS_BSCHL, type: string, description: "Posting key shown as a debit or credit flag: D or C."}
+    - {name: FS_VBUND2, type: string, description: "Trading partner 2. Never populated in the sample file."}
+    - {name: FS_SEGMENT, type: string, description: "Segment. Never populated in the sample file."}
+    - {name: col_1, type: string, description: "Test column the sender put first in the file. Its name is lower case in the file header, so it is declared in lower case: a name that differs only by case is rescued, not read."}
+    - {name: col2, type: string, description: "Test column the sender put first in the file, lower case in the file header (see col_1)."}
+    - {name: col3, type: string, description: "Test column the sender put first in the file, lower case in the file header (see col_1)."}
+
+  rules:
+    - { name: HEADQUARTERS, expression: "HEADQUARTERS IS NOT NULL AND length(trim(HEADQUARTERS)) > 0" }
+    - { name: RISK_STATE, expression: "TRIM(RISK_STATE) IN ('WA', 'NT','SA','QLD','NSW','VIC','TAS')" }
+
+  on_fail: quarantine
+
+quarantine:
+   schema: abs_quarantine

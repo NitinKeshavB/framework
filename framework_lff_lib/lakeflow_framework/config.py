@@ -38,8 +38,10 @@ BATCH_ID = "_batch_id"
 INGEST_TIMESTAMP = "_ingest_timestamp"
 IS_DELETED = "_is_deleted"
 RESCUED_DATA = "_rescued_data"
+BUSINESS_DATE = "load_business_date"
 LINEAGE_COLUMNS = frozenset(
     {
+        BUSINESS_DATE,
         SRC_FILE_PATH,
         SRC_FILE_NAME,
         SRC_ROW_HASH,
@@ -57,6 +59,7 @@ AUDIT_COLUMN_DESCRIPTIONS = {
     INGEST_TIMESTAMP: "When the pipeline wrote this row; silver reads rows newer than its last run",
     IS_DELETED: "True when the source no longer has this row. The row is kept, not removed",
     RESCUED_DATA: "Values that did not fit the declared columns, as JSON",
+    BUSINESS_DATE: "The business date of the data: the date the sender's control states for this file, or the day the row was loaded when it states none",
 }
 # Pipeline configuration keys. Prefer one compiled manifest (lff.manifest); lff.specs remains
 # as a comma-joined fallback for older deploys. Catalog is the environment catalog.
@@ -178,6 +181,15 @@ class Control:
     line: str | None = None
     delimiter: str | None = None
     next_run: str = "proceed"
+    # The business date the control states: a header name (file) or a field number or header
+    # (inline), read as ``date_format`` (``dd/MM/yyyy`` unless set) and kept on the ledger.
+    date: str | int | None = None
+    date_format: str | None = None
+    # A field of the control that says which file it is (``name``) and what it must say
+    # (``name_value``, compared in any case, trimmed). A control that says otherwise fails the
+    # delivery: it is not the file this table expects.
+    name: str | int | None = None
+    name_value: str | None = None
 
 
 @dataclass(frozen=True)
@@ -855,6 +867,10 @@ def compose_document(
     document = {key: value for key, value in spec.items() if key != "source"}
     authored = dict(spec["source"])
     if kind in FILE_KINDS:
+        folding: list[str] = []
+        authored = _fold_source(authored, label, folding)
+        if folding:
+            return spec, folding
         volume = source.get("raw_volume") if isinstance(source.get("raw_volume"), dict) else {}
         schema = str(volume.get("schema") or "")
         # The volume sits next to the table's other file settings; source.yaml only names the schema
@@ -1207,6 +1223,7 @@ _FILE_ONLY_KEYS = frozenset(
         "header_rows",
         "data_address",
         "path_glob",
+        "glob",
         "multiline",
         "file_events",
         "expect_file",
@@ -1217,6 +1234,8 @@ _FILE_ONLY_KEYS = frozenset(
         "external_location",
         "zip",
         "inbound",
+        "acknowledge",
+        "control",
     }
 )
 _DATABASE_ONLY_KEYS = frozenset({"catalog", "table", "mode"})
@@ -1260,9 +1279,54 @@ def _parse_database_source(
     return DatabaseSourceOptions(source_catalog, source_table, source_mode)
 
 
+def _fold_source(source: Mapping[str, Any], label: str, errors: list[str]) -> dict[str, Any]:
+    """The short form of a file source, as the long form it stands for.
+
+    ``glob`` is the name of the file that lands: the data file of a plain table, the zip of a zip
+    table. ``acknowledge`` and ``control`` may sit directly under ``source``. Each is moved into the
+    block it belongs to (``zip`` when there is one, else ``inbound``), so the rest of the parser sees
+    one shape. ``path_glob`` is the older name of ``glob`` for a plain table and still works.
+    """
+
+    folded = dict(source)
+    glob = folded.pop("glob", None)
+    moved = {key: folded.pop(key) for key in ("acknowledge", "control") if key in folded}
+    moved = {key: value for key, value in moved.items() if value is not None}
+    if glob in (None, "") and not moved:
+        return folded
+    if glob not in (None, "") and folded.get("path_glob"):
+        errors.append(f"{label}: set glob, or its older name path_glob, not both")
+        return folded
+    target = "zip" if folded.get("zip") is not None else None
+    if target is None and (folded.get("inbound") is not None or moved):
+        target = "inbound"
+    if target is None:
+        folded["path_glob"] = glob
+        return folded
+    block = folded.get(target)
+    if block is None:
+        block = {}
+    if not isinstance(block, dict):
+        return folded  # _zip_source says it must be a mapping
+    block = dict(block)
+    if glob not in (None, ""):
+        if block.get("glob") not in (None, ""):
+            errors.append(f"{label}: set the file name once: source.glob or {target}.glob")
+        else:
+            block["glob"] = glob
+    for key, value in moved.items():
+        if block.get(key) is not None:
+            errors.append(f"{label}: set {key} once: under source or under {target}")
+        else:
+            block[key] = value
+    folded[target] = block
+    return folded
+
+
 def _parse_file_source(
     source: Mapping[str, Any], load_method: str, label: str, errors: list[str]
 ) -> FileSourceOptions | None:
+    source = _fold_source(source, label, errors)
     file_format = str(source.get("format") or "")
     path = str(source.get("path") or "")
     ok = True
@@ -1462,8 +1526,49 @@ _ZIP_KEYS = frozenset({"glob", "members", "folder", "on_fail", "grain", "control
 _INBOUND_KEYS = _ZIP_KEYS - {"members"}
 _ACK_KEYS = frozenset({"of", "suffix", "wait"})
 _CONTROL_KEYS = frozenset(
-    {"where", "file", "file_column", "count", "sum", "sum_column", "line", "delimiter", "next_run"}
+    {
+        "where",
+        "file",
+        "file_column",
+        "count",
+        "sum",
+        "sum_column",
+        "line",
+        "delimiter",
+        "next_run",
+        "date",
+        "date_format",
+        "name",
+        "name_value",
+    }
 )
+DATE_FORMAT = "dd/MM/yyyy"
+_DATE_TOKENS = (
+    ("yyyy", "%Y"),
+    ("yy", "%y"),
+    ("MM", "%m"),
+    ("dd", "%d"),
+    ("HH", "%H"),
+    ("mm", "%M"),
+    ("ss", "%S"),
+)
+
+
+def date_pattern(fmt: str) -> str:
+    """A date format written as dd/MM/yyyy (``yyyy``, ``yy``, ``MM``, ``dd``, and ``HH``, ``mm``, ``ss`` for a
+    time that follows it, with any separator) as the
+    pattern Python reads. Raises ValueError for anything else, so a typo is refused at generate."""
+
+    pattern = fmt
+    for token, code in _DATE_TOKENS:
+        pattern = pattern.replace(token, code)
+    if not fmt.strip() or re.search(r"[A-Za-z0-9]", re.sub(r"%[A-Za-z]", "", pattern)):
+        raise ValueError(fmt)
+    if "%d" not in pattern or "%m" not in pattern or not ("%Y" in pattern or "%y" in pattern):
+        raise ValueError(fmt)
+    return pattern
+
+
 _NAME_PATTERN = re.compile(r"^[^/\\{}\[\]]+$")
 
 
@@ -1611,6 +1716,22 @@ def _control(
         errors.append(f"{label}: {key}.control.next_run must be one of {', '.join(NEXT_RUN)}")
     count = _recon_field(value.get("count"), f"{key}.control.count", label, errors)
     total = _recon_field(value.get("sum"), f"{key}.control.sum", label, errors)
+    date = _recon_field(value.get("date"), f"{key}.control.date", label, errors)
+    date_format = _optional_text(value.get("date_format"))
+    if date_format is not None:
+        try:
+            date_pattern(date_format)
+        except ValueError:
+            errors.append(
+                f"{label}: {key}.control.date_format must use dd, MM and yyyy (or yy), and HH, mm, ss for a time, with any "
+                f"separator, such as {DATE_FORMAT}"
+            )
+        if date is None:
+            errors.append(f"{label}: {key}.control.date_format needs control.date")
+    name = _recon_field(value.get("name"), f"{key}.control.name", label, errors)
+    name_value = _optional_text(value.get("name_value"))
+    if (name is None) != (name_value is None):
+        errors.append(f"{label}: {key}.control.name and name_value go together")
     sum_column = _optional_text(value.get("sum_column"))
     delimiter = _optional_text(value.get("delimiter"))
     if delimiter and ("'" in delimiter or len(delimiter) > 3):
@@ -1620,8 +1741,29 @@ def _control(
     if sum_column and not IDENTIFIER.match(sum_column):
         errors.append(f"{label}: {key}.control.sum_column must be a column name")
     allowed = {
-        "file": {"file", "file_column", "count", "sum", "sum_column", "delimiter"},
-        "inline": {"line", "count", "sum", "sum_column", "delimiter"},
+        "file": {
+            "file",
+            "file_column",
+            "count",
+            "sum",
+            "sum_column",
+            "delimiter",
+            "date",
+            "date_format",
+            "name",
+            "name_value",
+        },
+        "inline": {
+            "line",
+            "count",
+            "sum",
+            "sum_column",
+            "delimiter",
+            "date",
+            "date_format",
+            "name",
+            "name_value",
+        },
         "none": set(),
     }[where]
     stray = sorted(
@@ -1641,9 +1783,14 @@ def _control(
                 f"{label}: {TOKEN} pairs a data file with its control file, so zip.members and "
                 "zip.control.file both have it, or neither does"
             )
-        for name, field_value in (("count", count), ("sum", total)):
+        for field, field_value in (
+            ("count", count),
+            ("sum", total),
+            ("date", date),
+            ("name", name),
+        ):
             if isinstance(field_value, int):
-                errors.append(f"{label}: zip.control.{name} is a header name of the control file")
+                errors.append(f"{label}: zip.control.{field} is a header name of the control file")
     if where == "inline":
         if value.get("line") not in CONTROL_LINES:
             errors.append(f"{label}: {key}.control.line must be first or last")
@@ -1664,6 +1811,10 @@ def _control(
         line=str(value["line"]) if where == "inline" else None,
         delimiter=delimiter,
         next_run=next_run,
+        date=date,
+        date_format=date_format,
+        name=name,
+        name_value=name_value,
     )
 
 
@@ -1704,7 +1855,19 @@ def _check_zip(
 
 def _zip_document(zipped: ZipSource) -> dict[str, Any]:
     control: dict[str, Any] = {"where": zipped.control.where}
-    for key in ("file", "file_column", "count", "sum", "sum_column", "line", "delimiter"):
+    for key in (
+        "file",
+        "file_column",
+        "count",
+        "sum",
+        "sum_column",
+        "line",
+        "delimiter",
+        "date",
+        "date_format",
+        "name",
+        "name_value",
+    ):
         _put(control, key, getattr(zipped.control, key))
     if zipped.control.next_run != "proceed":
         control["next_run"] = zipped.control.next_run

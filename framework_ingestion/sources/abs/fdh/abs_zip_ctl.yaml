@@ -72,8 +72,11 @@ source:                                     # REQUIRED. The files: format and it
       count: RECCOUNT                       # REQUIRED if where=file or inline. Header name (file); field number or header (inline). header name in the .ctl
       sum: RECSUM                           # optional; needs sum_column. Same form as count. header name in the .ctl
       sum_column: TWBTRG                    # needed with sum. A column declared under raw_to_bronze.columns. NUM(15,2) amount summed against RECSUM. Must be in every .dat
+      date: DLV_DATE                        # optional. The business date the control states (its second column). Kept on the ledger and on every bronze row as load_business_date
+      date_format: yyyyMMdd                 # optional, dd/MM/yyyy. How date is written: dd, MM, yyyy (or yy) with any separator
       delimiter: "|"                        # optional. Splits the control file or line. At most 3 characters
       # optional, not set here:
+      #   name / name_value: a control field that must say which file it is (such as name: FS, name_value: "0716")
       #   file_column: control header holding the data file name
       #   next_run: proceed | hold (default proceed)
     acknowledge:                            # optional. Leave out and nothing waits

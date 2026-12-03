@@ -115,6 +115,7 @@ raw_to_bronze:
 #     source: { path_glob: "*ledger*.csv" }
 #
 # Added to every bronze and quarantine table by the framework, with no setting: _src_file_path,
-# _src_file_name, _src_row_hash, _batch_id, _ingest_timestamp, and _rescued_data for file formats.
+# _src_file_name, _src_row_hash, _batch_id, _ingest_timestamp, load_business_date (the day the row was
+# loaded, or the business date the sender's control states), and _rescued_data for file formats.
 # Checks added by the framework, which follow raw_to_bronze.on_fail: schema_conformance, cast_<column>,
 # not_null_<key> for primary keys. More on rules: framework_ingestion/QUALITY_RULES.md.

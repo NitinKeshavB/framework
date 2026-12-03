@@ -1,0 +1,50 @@
+# 8. A ZIP WITH CONTROL FILES AND A .ctl.ok FOR EACH ONE. Case 7 plus acknowledge.
+#
+#   <volume>/inbound/ABS_20261101.zip
+#   <volume>/inbound/ABS_01730.ctl.ok               the control file's name + .ok, beside the zip. Never inside it
+#
+# acknowledge.of: control waits for one <control file name>.OK per control file in the zip. Until they
+# are all there the zip stays in inbound/ and is not opened beyond listing its file names. After the
+# wait it fails on every run until they arrive.
+pipeline_id: latest_zip_control_file_ctl_ok                      # REQUIRED. Starts with the source system name; unique; letters, digits, _
+domain: finance                                                  # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: latest_examples                                     # REQUIRED. Identifier
+description: "A zip with control files and a .ctl.ok for each."  # optional. What the table holds; becomes the table comment, max 1024 characters
+team: finance_squad                                              # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: latest.owner@example.com                        # REQUIRED. Inherited from the source owner when omitted. Email
+delivery: zip_ctl_ok                                             # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+data:                                                            # REQUIRED. classification is required; pii is optional
+  classification: internal                                       # REQUIRED. internal | confidential | highly_confidential
+
+source:                                                          # REQUIRED. The files: where they are, their format, and how they arrive
+  volume: zip_ctl_ok_landing                                     # REQUIRED here (source.yaml names only the schema). A volume of the raw schema; create it first
+  raw_path: unpacked/                                            # optional for a regular file (any folder name; left out: the volume itself). REQUIRED with acknowledge or zip
+  glob: "ABS_*.zip"                                              # optional for a regular file, REQUIRED with acknowledge or zip. File-name pattern (* and ?, any case): the data file, or the zip
+  format: delimited                                              # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: "|"                                                 # REQUIRED for csv and delimited. At most 3 characters, no '
+  zip:                                                           # optional. The files arrive in zips (the zip's name is source.glob). Needs members
+    members: "ABS_{token}.dat"                                   # REQUIRED. The data files inside the zip. {token} pairs each with its control file
+  control:                                                       # optional. Where the recon is. Left out: where none (the rows loaded are the recon)
+    where: file                                                  # REQUIRED within control. file (a control file in the zip) | inline (a line of the file) | none
+    file: "ABS_{token}.ctl"                                      # REQUIRED if where is file; not allowed otherwise. {token} pairs it with its data file
+    count: RECCOUNT                                              # REQUIRED unless where is none. file: a header name. inline: a field number from 1, or a header name
+    sum: RECSUM                                                  # optional; needs sum_column. Same form as count
+    sum_column: amount                                           # needed with sum. A column declared under raw_to_bronze.columns
+    date: DLV_DATE                                               # optional. The business date, same form as count. Kept as load_business_date (ledger and bronze)
+    date_format: yyyyMMdd                                        # optional, dd/MM/yyyy. dd, MM, yyyy (or yy), HH, mm, ss with any separator; only the date is kept
+    delimiter: "|"                                               # optional. Splits the control file or line. At most 3 characters
+  acknowledge:                                                   # optional. Wait for <file name>.OK before taking the file. Left out: nothing waits
+    of: control                                                  # optional. delivery (default: <file or zip name>.OK) | control (<control file name>.OK, for zips with a control file). delivery (the default): <zip name>.OK. control: <control file name>.OK
+    wait: 2h                                                     # REQUIRED. <n>s | <n>m | <n>h | <n>d, n > 0 (30m, 2h, 1d), counted from the file's arrival
+
+raw_to_bronze:                                                   # REQUIRED. bronze, columns, rules, on_fail, load_type, primary_keys ...
+  bronze: {schema: latest_bronze, table: zip_control_file_ctl_ok} # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  load_type: append                                              # optional. append (default for files) | scd1 | scd2 | full_refresh
+  columns:                                                       # optional list. Each: name REQUIRED; type (default string), description, classification, pii optional
+    - {name: txn_id, type: string, description: "Transaction id."}                                                     # name REQUIRED; type string | int | bigint | double | decimal(p,s) | date | timestamp ...; description, classification, pii optional
+    - {name: amount, type: "decimal(18,2)", description: "Transaction amount."}
+  rules:                                                         # optional list. Each: name REQUIRED; expression REQUIRED (true for a good row); on_fail optional
+    - {name: txn_id_present, expression: "txn_id IS NOT NULL AND length(trim(txn_id)) > 0"}                            # name REQUIRED; expression REQUIRED: true for a good row, and null counts as a failure
+  on_fail: quarantine                                            # optional, needs rules. quarantine (default) | drop | warn: the file loads and is WARNING | fail: the file is blocked
+
+quarantine: {schema: latest_quarantine}                          # optional {schema, table, description}. Left out: no quarantine unless rules exist

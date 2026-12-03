@@ -23,6 +23,7 @@ from typing import Any
 
 from lakeflow_framework.config import (
     BATCH_ID,
+    BUSINESS_DATE,
     CATALOG_SETTING,
     IDENTIFIER,
     INGEST_TIMESTAMP,
@@ -680,7 +681,7 @@ def rescued_cast_exprs(columns: list[str], column: str, type_name: str) -> list[
 # read exactly what changed. Delta removes change files older than the retention.
 CHANGE_FEED_RETENTION = "interval 30 days"
 # Columns the pipeline stamps on every load. An SCD2 table must not open a version because of them.
-UNTRACKED_COLUMNS = (SRC_FILE_PATH, SRC_FILE_NAME, BATCH_ID, INGEST_TIMESTAMP)
+UNTRACKED_COLUMNS = (SRC_FILE_PATH, SRC_FILE_NAME, BATCH_ID, INGEST_TIMESTAMP, BUSINESS_DATE)
 _BATCH_ID: str | None = None
 _BATCH_STARTED: datetime | None = None
 # The per-file status of a file. FAILED means a row of it broke a ``fail`` rule and the file is blocked.
@@ -877,7 +878,7 @@ def files_sql(
 # written after the declared columns and a few audit columns, so a table of about 20 columns or more
 # would fail on its first write unless the statistics reach it.
 DELTA_STATS_COLUMNS = 32
-AUDIT_COLUMN_ROOM = 12
+AUDIT_COLUMN_ROOM = 13
 
 
 def stats_columns(config: PipelineConfig) -> str | None:
@@ -950,7 +951,12 @@ def _table_base(config: PipelineConfig, layer: str) -> dict[str, Any]:
     return options
 
 
-def _audit_exprs(config: PipelineConfig, batch: str | None = None) -> list[str]:
+FILE_DATE = "_file_business_date"
+
+
+def _audit_exprs(
+    config: PipelineConfig, batch: str | None = None, dated: bool = False
+) -> list[str]:
     """Select expressions for the audit columns added when a row is staged.
 
     The row hash, file path, file name, and load time come from the read itself, where ``*`` is
@@ -958,6 +964,14 @@ def _audit_exprs(config: PipelineConfig, batch: str | None = None) -> list[str]:
     """
 
     exprs = [f"{sql_string(batch or batch_id())} AS {BATCH_ID}"]
+    # The business date: the one the file's control stated (looked up by the file's path), else the
+    # day the row was loaded.
+    loaded = f"CAST({INGEST_TIMESTAMP} AS DATE)"
+    exprs.append(
+        f"coalesce({FILE_DATE}, {loaded}) AS {BUSINESS_DATE}"
+        if dated
+        else f"{loaded} AS {BUSINESS_DATE}"
+    )
     if config.delete_when:
         exprs.append(f"coalesce(CAST(({config.delete_when}) AS BOOLEAN), false) AS {IS_DELETED}")
     return exprs
@@ -1042,12 +1056,42 @@ def stage_frame(frame: Any, config: PipelineConfig, batch: str | None = None) ->
     columns = getattr(frame, "columns", None)
     if columns is not None:
         rules = with_columns(rules, columns)
+    dated = _states_a_date(config) and hasattr(frame, "sparkSession") and _has_path(columns)
+    if dated:
+        frame = _with_file_dates(frame, config)
     staged = frame.selectExpr(
-        "*", *_audit_exprs(config, batch), f"{failed_rules_sql(rules)} AS {DQ_COLUMN}"
+        "*", *_audit_exprs(config, batch, dated), f"{failed_rules_sql(rules)} AS {DQ_COLUMN}"
     )
+    if dated:
+        staged = staged.drop(FILE_DATE)
     if is_file_load(config):
         staged = staged.selectExpr("*", f"{result_sql(rules)} AS {DQ_RESULT}")
     return staged
+
+
+def _states_a_date(config: PipelineConfig) -> bool:
+    return config.zip is not None and config.zip.control.date is not None
+
+
+def _has_path(columns: Any) -> bool:
+    return columns is not None and SRC_FILE_PATH in list(columns)
+
+
+def _with_file_dates(frame: Any, config: PipelineConfig) -> Any:
+    """Add each row's file's business date, from what the unpack step recorded for it. A file with
+    none gets NULL, and the row takes the load day. The recorded dates are read as they are when the
+    batch starts, and the latest per path counts, so a file taken again does not double its rows."""
+
+    spark = frame.sparkSession
+    dates = spark.sql(
+        f"SELECT path AS _bd_path, max_by(business_date, recorded_at) AS {FILE_DATE} "
+        f"FROM {config.catalog}.framework_meta.business_dates "
+        f"WHERE dataflow = {sql_string(config.pipeline_id)} GROUP BY path"
+    )
+    on = f"regexp_replace({SRC_FILE_PATH}, '^dbfs:', '') = _bd_path"
+    from pyspark.sql import functions as F
+
+    return frame.join(dates, F.expr(on), "left").drop("_bd_path")
 
 
 def _register(graph: Graph, pipelines: Any, spark: Any, config: PipelineConfig) -> None:

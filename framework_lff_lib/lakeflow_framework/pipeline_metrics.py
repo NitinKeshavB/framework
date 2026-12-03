@@ -26,7 +26,7 @@ import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -543,8 +543,19 @@ DETAIL_COLUMNS = (
     # quarantined or dropped (a dropped row is kept nowhere, so only the load can say). And how many
     # of its values were not numbers. All zero for a file with no sum to check.
     "sum_breakdown",
+    # The business date the file's control states (the footer of a plain file, a field of a control
+    # file), or 1970-01-01 when it states none.
+    "load_business_date",
 )
-RECON_COLUMNS = DETAIL_COLUMNS[-7:-1]
+RECON_COLUMNS = (
+    "recon_where",
+    "recon_source",
+    "recon_count",
+    "recon_sum",
+    "recon_actual_count",
+    "recon_actual_sum",
+)
+NO_DATE = date(1970, 1, 1)
 SUM_BREAKDOWN_TYPE = (
     "STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), "
     "unparsable: BIGINT>"
@@ -571,7 +582,7 @@ def _detail_type(column: str) -> str:
         return SUM_BREAKDOWN_TYPE
     if column == "recorded_at":
         return "TIMESTAMP"
-    if column == "load_date":
+    if column in ("load_date", "load_business_date"):
         return "DATE"
     return "STRING"
 
@@ -613,6 +624,10 @@ def detail_value(column: str, value: Any) -> Any:
 
     if column == "sum_breakdown":
         return breakdown_tuple(value)
+    if column == "load_business_date":
+        if isinstance(value, str) and value:
+            return date.fromisoformat(value[:10])
+        return value or NO_DATE
     if value is not None:
         return value
     if column in _DETAIL_NUMBERS:
@@ -717,6 +732,8 @@ def file_records(rows: list[dict[str, Any]], recorded_at: datetime) -> list[tupl
                     _recon_count(item.get("recon_actual_count")),
                     _recon_sum(item.get("recon_actual_sum")),
                     item_breakdown(item),
+                    item.get("load_business_date")
+                    or _load_date(row.get("started_at") or recorded_at),
                 ),
                 strict=True,
             )

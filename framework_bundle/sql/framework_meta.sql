@@ -31,6 +31,15 @@ CREATE SCHEMA IF NOT EXISTS ${catalog}.framework_meta;
 -- does not grow with every job (hourly pipeline_updates and load metrics look here).
 CREATE SCHEMA IF NOT EXISTS ${catalog}.framework_events;
 
+-- The business date each delivered file's control states, written by the unpack step before the
+-- pipeline reads the file. The pipeline looks it up by path and puts it on every bronze row.
+CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.business_dates (
+  dataflow STRING NOT NULL,
+  path STRING NOT NULL,
+  business_date DATE NOT NULL,
+  recorded_at TIMESTAMP NOT NULL
+);
+
 -- Enumeration registration (discipline from the legacy Synapse framework).
 CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.ref_object_kind (
   object_kind STRING NOT NULL,
@@ -363,7 +372,8 @@ CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.ledger_detail (
   recon_sum DECIMAL(38,9),
   recon_actual_count BIGINT,
   recon_actual_sum DECIMAL(38,9),
-  sum_breakdown STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), unparsable: BIGINT>
+  sum_breakdown STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), unparsable: BIGINT>,
+  load_business_date DATE
 )
 CLUSTER BY (update_id, dataflow, recorded_at)
 TBLPROPERTIES (
@@ -383,6 +393,7 @@ ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_sum DECIMAL
 ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_actual_count BIGINT AFTER recon_sum;
 ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN recon_actual_sum DECIMAL(38,9) AFTER recon_actual_count;
 ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN sum_breakdown STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), unparsable: BIGINT> AFTER recon_actual_sum;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail ADD COLUMN load_business_date DATE AFTER sum_breakdown;
 
 CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.ledger_detail_archive (
   update_id STRING NOT NULL,
@@ -412,6 +423,7 @@ CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.ledger_detail_archive (
   recon_actual_count BIGINT,
   recon_actual_sum DECIMAL(38,9),
   sum_breakdown STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), unparsable: BIGINT>,
+  load_business_date DATE,
   archived_at TIMESTAMP NOT NULL,
   archive_quarter STRING NOT NULL
 )
@@ -428,6 +440,7 @@ ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_sum
 ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_actual_count BIGINT AFTER recon_sum;
 ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN recon_actual_sum DECIMAL(38,9) AFTER recon_actual_count;
 ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN sum_breakdown STRUCT<loaded: DECIMAL(38,9), quarantined: DECIMAL(38,9), dropped: DECIMAL(38,9), unparsable: BIGINT> AFTER recon_actual_sum;
+ALTER TABLE ${catalog}.framework_meta.ledger_detail_archive ADD COLUMN load_business_date DATE AFTER sum_breakdown;
 
 CREATE TABLE IF NOT EXISTS ${catalog}.framework_meta.job_runs_archive (
   job_name STRING NOT NULL,
@@ -1228,7 +1241,8 @@ WITH latest AS (
     'quarantined', CAST(coalesce(sum_breakdown.quarantined, 0) AS DECIMAL(38,5)),
     'dropped', CAST(coalesce(sum_breakdown.dropped, 0) AS DECIMAL(38,5)),
     'unparsable', coalesce(sum_breakdown.unparsable, 0)
-  ) AS sum_breakdown
+  ) AS sum_breakdown,
+  coalesce(load_business_date, load_date) AS load_business_date
   FROM ${catalog}.framework_meta.ledger_detail
   QUALIFY row_number() OVER (
     PARTITION BY job_name, layer, update_id, dataflow, detail_kind,

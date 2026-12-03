@@ -1,0 +1,48 @@
+# 10. A ZIP WHOSE DATA FILES END IN A RECON LINE, WITH A .OK.
+#
+#   <volume>/inbound/FEED_20261101.zip              holds FEED_1.csv, each ending "SALES FEED","31/01/2021","27631"
+#   <volume>/inbound/FEED_20261101.zip.OK
+#
+# The footer of each member is read and left out of the extracted copy. The whole zip, footers included,
+# goes to _archive/<date>/. A member whose count or date does not match is refused, and so is the zip.
+pipeline_id: latest_zip_footer_recon_ok                          # REQUIRED. Starts with the source system name; unique; letters, digits, _
+domain: finance                                                  # REQUIRED. Inherited from source.yaml when omitted. Identifier
+data_domain: latest_examples                                     # REQUIRED. Identifier
+description: "A zip whose data files carry a footer recon line, with a .OK." # optional. What the table holds; becomes the table comment, max 1024 characters
+team: finance_squad                                              # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
+technical_owner: latest.owner@example.com                        # REQUIRED. Inherited from the source owner when omitted. Email
+delivery: zip_footer_ok                                          # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+data:                                                            # REQUIRED. classification is required; pii is optional
+  classification: internal                                       # REQUIRED. internal | confidential | highly_confidential
+
+source:                                                          # REQUIRED. The files: where they are, their format, and how they arrive
+  volume: zip_footer_landing                                     # REQUIRED here (source.yaml names only the schema). A volume of the raw schema; create it first
+  raw_path: feed/                                                # optional for a regular file (any folder name; left out: the volume itself). REQUIRED with acknowledge or zip
+  glob: "FEED_*.zip"                                             # optional for a regular file, REQUIRED with acknowledge or zip. File-name pattern (* and ?, any case): the data file, or the zip
+  format: csv                                                    # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
+  delimiter: ","                                                 # REQUIRED for csv and delimited. At most 3 characters, no '
+  quote: double                                                  # optional. " | ' | none | double | single. Omit: the reader keeps its default
+  escape: none                                                   # optional. One character, or none (a quote inside a field is written twice)
+  zip:                                                           # optional. The files arrive in zips (the zip's name is source.glob). Needs members
+    members: "FEED_*.csv"                                        # REQUIRED. The data files inside the zip. {token} pairs each with its control file
+  control:                                                       # optional. Where the recon is. Left out: where none (the rows loaded are the recon)
+    where: inline                                                # REQUIRED within control. file (a control file in the zip) | inline (a line of the file) | none
+    line: last                                                   # REQUIRED if where is inline. first | last
+    count: 3                                                     # REQUIRED unless where is none. file: a header name. inline: a field number from 1, or a header name
+    date: 2                                                      # optional. The business date, same form as count. Kept as load_business_date (ledger and bronze)
+    name: 1                                                      # optional. A field that says which file this is, same form as count. Needs name_value
+    name_value: "SALES FEED"                                     # needed with name. What it must say (trimmed, any case); another value fails the file
+  acknowledge:                                                   # optional. Wait for <file name>.OK before taking the file. Left out: nothing waits
+    wait: 2h                                                     # REQUIRED. <n>s | <n>m | <n>h | <n>d, n > 0 (30m, 2h, 1d), counted from the file's arrival
+
+raw_to_bronze:                                                   # REQUIRED. bronze, columns, rules, on_fail, load_type, primary_keys ...
+  bronze: {schema: latest_bronze, table: zip_footer_recon_ok}    # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  load_type: append                                              # optional. append (default for files) | scd1 | scd2 | full_refresh
+  columns:                                                       # optional list. Each: name REQUIRED; type (default string), description, classification, pii optional
+    - {name: txn_id, type: string, description: "Transaction id."}                                                     # name REQUIRED; type string | int | bigint | double | decimal(p,s) | date | timestamp ...; description, classification, pii optional
+    - {name: amount, type: "decimal(18,2)", description: "Transaction amount."}
+  rules:                                                         # optional list. Each: name REQUIRED; expression REQUIRED (true for a good row); on_fail optional
+    - {name: txn_id_present, expression: "txn_id IS NOT NULL AND length(trim(txn_id)) > 0"}                            # name REQUIRED; expression REQUIRED: true for a good row, and null counts as a failure
+  on_fail: quarantine                                            # optional, needs rules. quarantine (default) | drop | warn: the file loads and is WARNING | fail: the file is blocked
+
+quarantine: {schema: latest_quarantine}                          # optional {schema, table, description}. Left out: no quarantine unless rules exist

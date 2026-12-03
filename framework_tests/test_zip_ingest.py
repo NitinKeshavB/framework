@@ -2831,3 +2831,171 @@ def test_a_recorded_zero_breakdown_is_checked_against_the_tables_instead(tmp_pat
     )
 
     assert summary["status"] == "PROCESSED"
+
+
+# --------------------------------------------------------------------------------- business date
+
+
+def _control(**kwargs):
+    from lakeflow_framework.config import Control
+
+    return Control(where="inline", line="last", count=3, **kwargs)
+
+
+def test_the_business_date_is_read_from_the_control_in_the_format_it_is_written():
+    footer = ["CLUB MARINE   ", "31/01/2021   ", "27631  "]
+    assert zip_ingest._business_date(_control(date=2), footer, None, "last line") == "2021-01-31"
+
+    file_control = _control(date="DLV_DATE", date_format="yyyyMMdd")
+    header = ["FS", "DLV_DATE", "RECCOUNT"]
+    row = ["0716", "20260926", "15"]
+    assert zip_ingest._business_date(file_control, row, header, "control") == "2026-09-26"
+    assert zip_ingest._business_date(_control(), footer, None, "last line") is None
+
+
+def test_a_business_date_that_is_not_a_date_fails_the_file_and_says_what_it_found():
+    with pytest.raises(
+        zip_ingest._Refused, match=r"not a date written as dd/MM/yyyy: '2021-01-31'"
+    ):
+        zip_ingest._business_date(_control(date=2), ["x", "2021-01-31", "5"], None, "last line")
+
+
+def test_a_control_that_says_it_is_another_file_is_refused_and_the_name_comes_from_the_spec():
+    control = _control(name=1, name_value="club marine")
+    zip_ingest._check_name(control, ["CLUB MARINE   ", "d", "5"], None, "last line")  # any case
+
+    with pytest.raises(zip_ingest._Refused, match="says 'SOMEONE ELSE', not 'club marine'"):
+        zip_ingest._check_name(control, ["SOMEONE ELSE", "d", "5"], None, "last line")
+
+
+def test_the_business_date_and_name_checks_survive_the_spec_round_trip_and_are_validated(tmp_path):
+    spec = TI_FILE.replace(
+        "    glob",
+        "    glob",
+    )
+    config = _table(
+        tmp_path,
+        spec
+        + "    control: {where: inline, line: last, count: 3, date: 2, name: 1, name_value: CLUB}\n",
+    )
+    document = config.canonical()["source_to_raw"]["source"]["inbound"]["control"]
+    assert document["date"] == 2 and document["name"] == 1 and document["name_value"] == "CLUB"
+    with pytest.raises(ConfigValidationError, match="name and name_value go together"):
+        _table(
+            tmp_path / "b", spec + "    control: {where: inline, line: last, count: 3, name: 1}\n"
+        )
+    with pytest.raises(ConfigValidationError, match="date_format must use dd, MM and yyyy"):
+        _table(
+            tmp_path / "c",
+            spec
+            + "    control: {where: inline, line: last, count: 3, date: 2, date_format: foo}\n",
+        )
+
+
+def test_the_unpack_step_tells_the_pipeline_each_files_business_date_before_it_reads_it(
+    tmp_path, volume
+):
+    config = _local(_table(tmp_path, ABS_ZIP), volume)
+    members = [
+        zip_ingest.Member(
+            "a.dat", "/Volumes/c/s/v/things/20261202/a.dat", "file", business_date="2026-09-26"
+        ),
+        zip_ingest.Member("b.dat", "/Volumes/c/s/v/things/20261202/b.dat", "file"),
+    ]
+    spark = _Spark()
+
+    zip_ingest.write_business_dates(spark, "framework_dev", config, members, NOW)
+
+    ((name, records),) = spark.writes
+    assert name.endswith("framework_meta.business_dates")
+    assert [(r[0], r[1]) for r in records] == [(config.pipeline_id, members[0].path)]  # b has none
+    assert records[0][2].isoformat() == "2026-09-26"
+
+
+def test_a_ledger_row_with_no_business_date_takes_the_load_day():
+    from lakeflow_framework.pipeline_metrics import file_records
+
+    started = datetime(2026, 12, 2, 8, 0, tzinfo=UTC)
+    base = {
+        "update_id": "u",
+        "dataflow": "d",
+        "job_name": "j",
+        "layer": "bronze",
+        "target_table": "t",
+        "started_at": started,
+    }
+    file = {"status": "PROCESSED", "src_file_path": "/p", "src_file_name": "p"}
+    (kept,) = file_records(
+        [{**base, "_files": [{**file, "load_business_date": "2021-01-31"}]}], started
+    )
+    (default,) = file_records([{**base, "_files": [file]}], started)
+
+    from lakeflow_framework.pipeline_metrics import DETAIL_COLUMNS
+
+    position = DETAIL_COLUMNS.index("load_business_date")
+    assert kept[position].isoformat() == "2021-01-31"
+    assert default[position] == started.date()
+
+
+# ------------------------------------------------------------------ source.glob, short form
+
+
+def _short(tmp_path, source: str, name: str = "a"):
+    return _table(tmp_path / name, source)
+
+
+def test_glob_is_the_file_name_of_a_plain_table_and_path_glob_still_works(tmp_path):
+    new = _short(tmp_path, '  format: csv\n  glob: "TI_*.csv"\n', "new")
+    old = _short(tmp_path, '  format: csv\n  path_glob: "TI_*.csv"\n', "old")
+
+    assert new.path_glob == old.path_glob == "TI_*.csv"
+    assert new.zip is None  # nothing about delivery changes for a plain table
+    with pytest.raises(ConfigValidationError, match="glob, or its older name path_glob, not both"):
+        _short(tmp_path, '  format: csv\n  glob: "a*.csv"\n  path_glob: "b*.csv"\n', "both")
+
+
+def test_a_plain_file_with_an_ok_is_a_glob_and_an_acknowledge_under_source(tmp_path):
+    short = _short(
+        tmp_path, '  format: csv\n  glob: "TI_*.csv"\n  acknowledge: {wait: 2h}\n', "short"
+    )
+    long = _short(
+        tmp_path,
+        '  format: csv\n  inbound:\n    glob: "TI_*.csv"\n    acknowledge: {wait: 2h}\n',
+        "long",
+    )
+
+    assert short.zip is not None and not short.zip.packed
+    assert short.zip.glob == "TI_*.csv" and short.zip.acknowledge.wait.total_seconds() == 7200
+    assert short.canonical() == long.canonical()  # the same table, written shorter
+
+
+def test_a_zip_is_a_glob_for_the_zip_and_members_inside_it(tmp_path):
+    short = _short(
+        tmp_path,
+        '  format: delimited\n  delimiter: "|"\n  glob: "abs_*.zip"\n'
+        '  zip: {members: "abs_{token}.dat"}\n'
+        "  control: {where: file, file: 'abs_{token}.ctl', count: RECCOUNT, sum: RECSUM, "
+        "sum_column: amount}\n"
+        "  acknowledge: {wait: 1h, of: control}\n",
+        "short",
+    )
+
+    assert short.zip.packed and short.zip.glob == "abs_*.zip"
+    assert short.zip.members == "abs_{token}.dat"
+    assert short.zip.control.where == "file" and short.zip.acknowledge.of == "control"
+
+
+def test_the_same_setting_in_two_places_is_refused(tmp_path):
+    with pytest.raises(ConfigValidationError, match="set acknowledge once"):
+        _short(
+            tmp_path,
+            '  format: csv\n  glob: "a*.csv"\n  acknowledge: {wait: 1h}\n'
+            "  inbound: {acknowledge: {wait: 2h}}\n",
+            "twice",
+        )
+    with pytest.raises(ConfigValidationError, match="set the file name once"):
+        _short(
+            tmp_path,
+            '  format: csv\n  glob: "a*.csv"\n  inbound: {glob: "b*.csv"}\n',
+            "twice_name",
+        )

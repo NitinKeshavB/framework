@@ -98,12 +98,68 @@ deliveries and their schedules, the owner. A table spec only repeats a value to 
 | `header_rows` | **required for `excel`** | `0` `1` | |
 | `data_address` | **required for `excel`** | `"'Sheet1'!A1"` | |
 | `multiline` | optional, `false` | `true` `false` | A json record spans lines |
-| `path_glob` | optional | file-name pattern, see [Patterns](#4-patterns-what-is-accepted) | Only some files in the folder belong to this table. **Not allowed with `zip`** |
+| `glob` | optional for a plain table, **required for a zip or acknowledged table** | file-name pattern, see [Patterns](#4-patterns-what-is-accepted) | The name of the file that lands: the data file of a plain table (`TI_*.csv`), or the zip of a zip table (`ABS_*.zip`). Only these files belong to this table. `path_glob` is its older name for a plain table and still works |
+| `acknowledge` | optional | block, section 6 | Wait for `<file name>.OK` before taking the file. Add it to any table; nothing else changes |
+| `control` | optional | block, section 6 | Where the file's recon is: a line of the file, or a control file in the zip. Left out, the rows loaded are the recon |
+| `path_glob` | optional | file-name pattern | The older name of `glob` for a plain table. Do not set both |
 | `schema_evolution` | optional, `rescue` | `rescue` `add_new_columns` `fail` `none` | See below |
 | `infer_schema` | optional | `typed` `strings` | Only `csv`, `delimited`, `json`. Not allowed for the other formats |
 | `max_files_per_trigger` | optional | integer > 0 | Limit how many files one update reads |
 | `expect_file` | optional | `true` `false` | A scheduled load expects a file with rows each run (on by default); set `false` for tables that may be empty |
 | `zip` | optional | block, section 6 | The files arrive inside zip archives |
+
+### Which settings to add: the file section in four cases
+
+Every file table sets the same common things: `volume`, `glob` (the name of the file that lands),
+`format`, and that format's own fields (`delimiter`, `header`, `schema_evolution`, ...). The columns,
+rules and quarantine are the same too. **Only a `.OK` file or a zip adds anything.**
+
+| You have | Add to the common settings | Where the file is read from |
+| --- | --- | --- |
+| **1. A regular file** | nothing. `raw_path` is optional and may be any folder name | `<volume>/<raw_path>/`, and the date folders in it, as files arrive. It is never moved, unless it fails (then `_failed/`) |
+| **2. A regular file with a `.OK`** | `acknowledge: {wait: 2h}`, and `raw_path` (required) | The job waits for `<file>.OK`, then moves the file, under the same name, into `<raw_path>/<date>/`. If a recon line is taken out of it, the pipeline reads a copy without that line and the file as the sender wrote it goes to `_archive/<date>/` |
+| **3. A zip** | `zip: {members: "..."}` and `control:` when it has one, and `raw_path` (required) | The job extracts the members into `<raw_path>/<date>/`. The zip goes to `_archive/<date>/` |
+| **4. A zip with a `.OK`** | the zip settings plus `acknowledge:` | As 3, once the `.OK` is there |
+
+```yaml
+# 1. A regular file: nothing to add
+source:
+  volume: club_extract
+  glob: "CLUB_MARINE_*.csv"            # the name of the file that lands
+  format: csv
+  delimiter: ","
+
+# 2. The same file with a .OK: add acknowledge (and raw_path)
+source:
+  volume: club_extract
+  raw_path: club_marine/               # where it is read from, as date folders
+  glob: "CLUB_MARINE_*.csv"
+  format: csv
+  delimiter: ","
+  acknowledge: {wait: 2h}              # waits for CLUB_MARINE_20210131.csv.OK
+  # control: {where: inline, line: last, count: 3, date: 2}   # only if the file carries a recon line
+
+# 3. A zip: glob is the zip, zip.members is the data file inside it
+source:
+  volume: abs_zip_extract
+  raw_path: unpacked/
+  glob: "BCAB_GRP_*.zip"
+  format: delimited
+  delimiter: "|"
+  zip: {members: "BCAB_GRP_*.dat"}
+  control: {where: file, file: "BCAB_GRP_*.ctl", count: RECCOUNT, sum: RECSUM, sum_column: TWBTRG}
+
+# 4. A zip with a .OK: add acknowledge to the zip
+source:
+  # ... as 3, and
+  acknowledge: {of: control, wait: 2h}  # waits for BCAB_GRP_SI3_x.ctl.ok
+```
+
+`glob` names what lands in every case, so the same word means the same thing in all four. `acknowledge`
+and `control` may sit directly under `source` as above, or inside the `zip` or `inbound` block; set each
+in one place only. The longer `source.inbound: {glob, acknowledge, control}` form still works and means
+case 2. `folder` (where files land, default `inbound`), `grain` and `on_fail` need the block: put them in
+`zip:` or `inbound:` when you need to change them.
 
 What each format needs, minimum:
 
@@ -416,6 +472,10 @@ has no manifest, so there is nothing to check; its control files are then kept f
 | `sum` | optional | Same form as `count`. Needs `sum_column` |
 | `sum_column` | with `sum` | A column declared under `raw_to_bronze.columns` |
 | `line` | `where: inline` | `first` or `last` |
+| `date` | optional | The business date the control states. Same form as `count`. It is kept on the ledger as `load_business_date` (`1970-01-01` when none). A value that is not a date in `date_format` fails the delivery |
+| `date_format` | optional, `dd/MM/yyyy` | How `date` is written: `dd`, `MM` and `yyyy` (or `yy`), then `HH`, `mm`, `ss` if a time follows it (`yyyy-MM-dd-HH.mm.ss`), with any separator. Only the date is kept. Needs `date` |
+| `name` | optional | A control field that says which file this is. Same form as `count`. Needs `name_value` |
+| `name_value` | with `name` | What `name` must say, trimmed and in any case. Any other value fails the delivery: it is not the file this table expects. Set it in the spec; nothing is built in |
 | `delimiter` | optional | Splits the control file or line. Default: the table's delimiter, else `,`; `text` and `fixed_width` split on spaces. The table's `quote` and `escape` apply to that split |
 | `next_run` | optional, `proceed` | `hold`: after a failure take no other zip until it is fixed |
 
@@ -544,6 +604,8 @@ To list deliveries, use the parent rows: `error_message LIKE 'archive:%'`.
 **Which ids mean what.** `update_id` is the pipeline update for rows the pipeline wrote, `zip-<job run>` for rows the zip task wrote, and `backfill-<job run>` for a backfill. `v_ledger` and `v_ledger_detail` add resolved `job_run_id` and, on `v_ledger_detail`, `pipeline_update_id` (the update that loaded the row; a zip's own row takes the update of the files loaded from it).
 
 **No column is NULL.** What is not known or does not apply is written as: `0` for a count or a sum, `''` (empty text) for text such as `src_object` (a file from no zip), `failed_rules`, `error_message` (a success), `failure_reason`, `batch_id` and `pipeline_update_id` (nothing was loaded, for example a refused zip), and `none` for `recon_where` when no control or recon line was declared. A zip's own row has `0` counts: add up its file rows (`error_message NOT LIKE 'archive:%'`), not the zip's. Rows written before this rule are shown the same way by the views.
+
+**Business date.** Every bronze and quarantine row has a `load_business_date` column (a `DATE`). It is the date the file's control states when the spec sets `control.date` (for example the second column of an ABS control file, `DLV_DATE`, or a field of a footer line), read as `control.date_format` (`dd/MM/yyyy` unless set). When the control states none, it is the day the row was loaded. The ledger keeps it too, as `ledger_detail.load_business_date`, with the same rule. The unpack step records each file's date in `framework_meta.business_dates` before the pipeline reads the file, and the pipeline looks it up by path. A date that is not written in the format fails the delivery.
 
 **Sums by what became of the rows.** When the control gives a sum (`control.sum` with `sum_column`), each file's row has one column, `sum_breakdown`, that says what its rows added up to in that column: `loaded` (bronze), `quarantined` and `dropped` (a dropped row is kept nowhere, so this is the only place its amount is known; a file blocked by a `fail` rule has its good rows here too), and `unparsable` (how many values were not numbers). Query it as `sum_breakdown.dropped`. It is `0` in every part when there is no sum to check. The recon compares the control with the first three added together, to 5 decimal places, so a file whose bad rows were quarantined or dropped still reconciles when nothing is missing. A mismatch says how the rows added up: `loaded 20.50 + quarantined 0 + dropped 5.00`. A value that is not a number fails the file, naming the column, because the sum cannot be checked.
 

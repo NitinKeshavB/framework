@@ -44,6 +44,8 @@ raw_to_bronze:
   infer_schema: strings
   # Declaring the columns turns type inference off, so every column lands as the type given here.
   # A value that cannot be read as that type goes to _rescued_data instead of failing the load.
+  # A declared name must match the file's header exactly, in case too: a column whose name differs only
+  # by case is not read into the declared column, it is rescued, and every row then fails schema_conformance.
   columns:
     - { name: ride_id, type: string, description: Unique id of the ride }
     - { name: rideable_type, type: string, description: Kind of bike used }

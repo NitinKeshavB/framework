@@ -7,7 +7,7 @@ spec and regenerate. `./run.sh bundle:validate` regenerates it first.
 
 | Team or project | Tables | Source systems |
 | --- | --- | --- |
-| fdh | 4 | abs |
+| fdh | 6 | abs |
 
 ## finance / abs
 
@@ -16,28 +16,38 @@ Raw schema: `abs_raw`. Files land in a volume here as delivered, and bronze read
 
 | Delivery | When |
 | --- | --- |
+| cm_daily | cron `0 0 18 * * ?` |
 | daily | cron `0 0 2 * * ?` |
 | evening | cron `0 0 18 * * ?` |
+| pol_daily | cron `0 0 18 * * ?` |
 | tax_evening | cron `0 0 18 * * ?` |
 | zip_tax_evening | cron `0 0 18 * * ?` |
 
 | Table | Delivery | Requested by | Reads | Load | Bronze | Technical owner |
 | --- | --- | --- | --- | --- | --- | --- |
 | abs_accounting | evening | fdh | volume abs_raw.finance_source_extract/ (csv) | volume_files | abs_bronze.accounting_abs | nitinkeshav.bolla@allianz.com.au |
+| abs_cm_finance | cm_daily | fdh | volume abs_raw.cm_extract/club_marine (csv) | volume_files | abs_bronze.cm_finance | nitinkeshav.bolla@allianz.com |
 | abs_gl | daily | fdh | volume abs_raw.gl_source_extract/ (csv) | volume_files | abs_bronze.gl_abs | nitinkeshav.bolla@allianz.com.au |
+| abs_pol_finance | pol_daily | fdh | volume abs_raw.pol_extract/polisy_finance (csv) | volume_files | abs_bronze.pol_finance | nitinkeshav.bolla@allianz.com |
 | abs_tax | tax_evening | fdh | volume abs_raw.tax_source_extract/ (csv) | volume_files | abs_bronze.gl_tax | nitinkeshav.bolla@allianz.com.au |
 | abs_zip_demo_tax | zip_tax_evening | fdh | volume abs_raw.abs_zip_extract/unpacked (delimited) | volume_files | abs_bronze.gl_tax_zip | nitinkeshav.bolla@allianz.com |
 
 ```mermaid
 flowchart LR
+  abs_cm_daily{{cm_daily}}
   abs_daily{{daily}}
   abs_evening{{evening}}
+  abs_pol_daily{{pol_daily}}
   abs_tax_evening{{tax_evening}}
   abs_zip_tax_evening{{zip_tax_evening}}
   abs_evening -->|fdh| abs_accounting[abs_accounting]
   abs_accounting --> abs_bronze_accounting_abs[abs_bronze.accounting_abs]
+  abs_cm_daily -->|fdh| abs_cm_finance[abs_cm_finance]
+  abs_cm_finance --> abs_bronze_cm_finance[abs_bronze.cm_finance]
   abs_daily -->|fdh| abs_gl[abs_gl]
   abs_gl --> abs_bronze_gl_abs[abs_bronze.gl_abs]
+  abs_pol_daily -->|fdh| abs_pol_finance[abs_pol_finance]
+  abs_pol_finance --> abs_bronze_pol_finance[abs_bronze.pol_finance]
   abs_tax_evening -->|fdh| abs_tax[abs_tax]
   abs_tax --> abs_bronze_gl_tax[abs_bronze.gl_tax]
   abs_zip_tax_evening -->|fdh| abs_zip_demo_tax[abs_zip_demo_tax]

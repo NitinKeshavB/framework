@@ -1,0 +1,103 @@
+# POLISY finance extract: one csv whose FIRST line is the recon, then the column header, then the rows.
+#
+#   inbound/POLISY_FINANCE_20261029.csv       line 1: RECORD_TYPE,FILE_HEADER,SOURCE_SYSTEM_ID,POLISY,RUN_DATE,20260205,
+#                                                       TRANSACTION_COUNT,145,TRANSACTION_TOTAL,-6740.77,
+#                                                       FILE_CREATION_DATETIME,2026-10-29-20.37.57   ,,,,
+#                                             line 2: SOURCE_TABLE,BATC_CMPNY,... (the column header)
+#                                             lines 3+: the 145 transactions
+#   inbound/POLISY_FINANCE_20261029.csv.OK    the sender's "complete" signal (empty): the file name plus .OK
+#
+# Fields of line 1, counting from 1:   4 POLISY (who sent it)   8 row count   10 amount total
+#                                      12 creation date and time (the business date)
+#
+# What happens to the file (adjust glob to the real name):
+#   1. it waits for its .OK;
+#   2. line 1 is read: the row count must equal the data rows and the total must equal the sum of AMOUNT
+#      (to 5 decimal places), or the file is refused before anything loads;
+#   3. the file is copied WITHOUT line 1 into <raw_path>/<grain>/ for the pipeline, and
+#   4. the file exactly as the sender wrote it, line 1 included, goes to _archive/<grain>/ under its own name.
+#      That is the copy to keep for audit and for a later reload.
+pipeline_id: polisy_finance                   # REQUIRED. Starts with the source system name (polisy); unique; letters, digits, _
+domain: finance                               # REQUIRED. Inherited from source.yaml when omitted
+data_domain: policy_transactions              # REQUIRED. Identifier
+description: POLISY finance transactions, one csv per run with its recon on the first line.
+team: finance_squad                           # REQUIRED. Inherited from the folder or source.yaml when omitted
+technical_owner: your.name@allianz.com        # REQUIRED. Email
+layer: bronze
+delivery: daily                               # a name under deliveries in source.yaml
+data:
+  classification: confidential                # REQUIRED. internal | confidential | highly_confidential
+
+source:
+  raw_path: polisy_finance/                   # REQUIRED. Files go to <raw_path>/<grain>/
+  format: csv
+  delimiter: ","
+  header: true                                # the first line AFTER the recon line is the column header
+  schema_evolution: rescue                    # a column the sender adds is kept in _rescued_data
+  inbound:
+    glob: "POLISY_FINANCE_*.csv"              # REQUIRED. The data file's name; it keeps its name
+    control:
+      where: inline                           # the recon is a line of the file itself
+      line: first                             # line 1; it is left out of the copy the pipeline reads
+      count: 8                                # field 8: TRANSACTION_COUNT (145)
+      sum: 10                                 # field 10: TRANSACTION_TOTAL (-6740.77)
+      sum_column: AMOUNT                      # the column added up and compared with that total
+      date: 12                                # field 12: FILE_CREATION_DATETIME, the business date
+      date_format: yyyy-MM-dd-HH.mm.ss        # 2026-10-29-20.37.57 ; only the date, 2026-10-29, is kept
+      name: 4                                 # field 4 must say which system sent it
+      name_value: POLISY                      # a file whose field 4 is anything else is refused
+    acknowledge:
+      wait: 2h                                # wait up to 2h from arrival for POLISY_FINANCE_20261029.csv.OK
+
+raw_to_bronze:
+  bronze: {schema: polisy_bronze, table: finance}
+  load_type: append
+  columns:                                    # all text; AMOUNT is cast to a number only to be added up
+    - {name: SOURCE_TABLE, type: string, description: "Source table the transaction came from, such as MTRN41."}
+    - {name: BATC_CMPNY, type: string}
+    - {name: BATC_BRCH, type: string}
+    - {name: BATC_ACC_YR, type: string}
+    - {name: BATC_ACC_MTH, type: string}
+    - {name: BATC_BATCH_TYP, type: string}
+    - {name: BATC_BATCH, type: string}
+    - {name: SEARCH_KEY, type: string}
+    - {name: POLY_CMPNY, type: string}
+    - {name: POLY_BRCH, type: string}
+    - {name: POLY_POLCY, type: string, description: "Policy number."}
+    - {name: POLY_TYP, type: string}
+    - {name: POLY_CNOTE, type: string}
+    - {name: POLY_REMAINDER, type: string}
+    - {name: CLAIM_KEY, type: string}
+    - {name: ACCOUNT_KEY, type: string}
+    - {name: RISK_NO, type: string}
+    - {name: TRAN_NO, type: string}
+    - {name: SUB_CLASS, type: string}
+    - {name: RISK_CLASS, type: string}
+    - {name: PRODUCT_CODE, type: string}
+    - {name: BRANCH, type: string}
+    - {name: RISK_STATE, type: string}
+    - {name: DATE_EFFECTIVE, type: string}
+    - {name: DATE_EXPIRY, type: string}
+    - {name: COMPONENT, type: string, description: "Amount component, such as CASH_AMT."}
+    - {name: AMOUNT, type: string, description: "Transaction amount. Added up and compared with TRANSACTION_TOTAL on line 1."}
+    - {name: AGENT_KEY, type: string}
+    - {name: CASH_KEY, type: string}
+    - {name: TRAN_TYPE, type: string}
+    - {name: ENDORSEMENT_TYPE, type: string}
+    - {name: RI_METHOD, type: string}
+    - {name: RI_WOC_NO, type: string}
+    - {name: AUDIT_TERM, type: string}
+    - {name: AUDIT_TIMESTAMP, type: string}
+    - {name: RUN_DATE, type: string}
+    - {name: RUN_NUMBER, type: string}
+    - {name: COMPANY, type: string}
+    - {name: GL_CMPNY, type: string}
+    - {name: GL_SUB_CLASS, type: string}
+    - {name: CHRG_TYP1, type: string}
+    - {name: CHRG_TYP2, type: string}
+    - {name: CLAIM_YEAR_IND, type: string}
+  rules:
+    - {name: policy_present, expression: "POLY_POLCY IS NOT NULL AND length(trim(POLY_POLCY)) > 0"}
+  on_fail: quarantine                         # a bad row goes to quarantine; the file is WARNING and the job succeeds
+
+quarantine: {schema: polisy_quarantine}
