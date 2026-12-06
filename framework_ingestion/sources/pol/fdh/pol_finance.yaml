@@ -28,11 +28,12 @@ data:                                                            # REQUIRED. cla
 source:                                                          # REQUIRED. The files: where they are, their format, and how they arrive
   volume: pol_extract                                            # REQUIRED here (source.yaml names only the schema). A volume of the raw schema; create it first
   raw_path: polisy_finance/                                      # optional for a regular file (any folder name; left out: the volume itself). REQUIRED with acknowledge or zip
-  glob: "POLISY_FINANCE_*.csv"                                   # optional for a regular file, REQUIRED with acknowledge or zip. File-name pattern (* and ?, any case): the data file, or the zip
+  glob: "RGS1*.csv"                                   # optional for a regular file, REQUIRED with acknowledge or zip. File-name pattern (* and ?, any case): the data file, or the zip
   format: csv                                                    # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
-  delimiter: ","                                                 # REQUIRED for csv and delimited. At most 3 characters, no '
-  header: true                                                   # optional. true (default) | false. csv and delimited
-  schema_evolution: rescue                                       # optional, rescue. rescue | add_new_columns | fail | none: what a column the table does not have does
+  delimiter: "|"                                                 # REQUIRED for csv and delimited. At most 3 characters, no '
+  header: true
+  quote: double                                            # optional. true (default) | false. csv and delimited
+  schema_evolution: fail                                       # optional, rescue. rescue | add_new_columns | fail | none: what a column the table does not have does
   control:                                                       # optional. Where the recon is. Left out: where none (the rows loaded are the recon)
     where: inline                                                # REQUIRED within control. file (a control file in the zip) | inline (a line of the file) | none
     line: first                                                  # REQUIRED if where is inline. first | last

@@ -1621,6 +1621,27 @@ def test_a_plain_inbound_file_with_a_trailer_is_copied_without_it(tmp_path, volu
     assert (volume / "_archive" / GRAIN / "TI_1AU.csv").is_file()
 
 
+def test_a_plain_inbound_file_with_a_padded_header_name_is_loaded_with_the_name_trimmed(
+    tmp_path, volume
+):
+    spec = (
+        TI_FILE
+        + "    control: {where: inline, line: first, count: 3, sum: 4, sum_column: amount}\n"
+    )
+    config = _local(_table(tmp_path, spec), volume)
+    path = volume / "inbound" / "TI_1AU.csv"
+    path.write_text("T,x,2,3.00\nthing_id,amount            \nA001,1.00\nA002,2.00\n")
+
+    (outcome,) = zip_ingest.unpack_zip(path, [config], NOW, {})
+
+    (member,) = outcome.members
+    assert outcome.status == "PROCESSED"
+    assert Path(member.path).read_text() == "thing_id,amount\nA001,1.00\nA002,2.00\n"
+    # the sender's file is archived as it came, padded name and recon line included
+    archived = (volume / "_archive" / GRAIN / "TI_1AU.csv").read_text()
+    assert archived == "T,x,2,3.00\nthing_id,amount            \nA001,1.00\nA002,2.00\n"
+
+
 def test_a_plain_file_two_inbound_tables_match_is_left_in_place(tmp_path, volume):
     first = _local(_table(tmp_path / "a", TI_FILE), volume)
     second = dataclasses.replace(first, pipeline_id="files_other")
@@ -1674,6 +1695,61 @@ def test_an_acknowledge_block_survives_the_round_trip(tmp_path):
     document = config.canonical()["source_to_raw"]["source"]["inbound"]
     assert document["acknowledge"] == {"wait": "90m", "suffix": ".done"}
     assert "members" not in document
+
+
+def test_blanks_around_a_header_name_are_trimmed_in_the_copy_the_pipeline_reads(tmp_path):
+    import io
+
+    config = _table(tmp_path, _acked(TI_FILE, "    acknowledge: {wait: 1h}\n"))
+    clean = zip_ingest._header_cleaner(config)
+    assert clean is not None
+    padded = b"A,B ,CLAIM_YEAR_IND            \r\n"
+    assert clean(padded) == b"A,B,CLAIM_YEAR_IND\r\n"
+    assert clean(b"\xef\xbb\xbfA, B\n") == b"\xef\xbb\xbfA,B\n"
+    clean_line = b"A,B,C\r\n"
+    assert clean(clean_line) is clean_line  # a header with nothing to trim is left as it was
+
+    rows = b"1,2,3  \r\n4,5,6\r\n"
+    recon = b'"POLISY",8,x\r\n'
+    for skip, data in (
+        ("first", recon + padded + rows),
+        ("last", padded + rows + recon),
+        (None, padded + rows),
+    ):
+        out = io.BytesIO()
+        zip_ingest._copy(io.BytesIO(data), out, skip, clean)
+        assert (
+            out.getvalue() == b"A,B,CLAIM_YEAR_IND\r\n" + rows
+        )  # values and the rest as they were
+
+
+def test_an_acknowledgement_can_replace_the_extension_instead_of_adding_to_it(tmp_path, volume):
+    spec = _acked(TI_FILE, "    acknowledge: {wait: 1h, replace_extension: true}\n")
+    config = _table(tmp_path, spec)
+
+    document = config.canonical()["source_to_raw"]["source"]["inbound"]
+    assert document["acknowledge"] == {"wait": "1h", "replace_extension": True}
+    ack = config.zip.acknowledge
+    assert ack.companion("TI_1AU.csv") == "TI_1AU.OK"
+    assert ack.companion("noextension") == "noextension.OK"
+    assert ack.companion("a.b.csv") == "a.b.OK"
+    # the default is unchanged: the suffix is added to the whole name
+    plain = _table(tmp_path, _acked(TI_FILE, "    acknowledge: {wait: 1h}\n")).zip.acknowledge
+    assert plain.companion("TI_1AU.csv") == "TI_1AU.csv.OK"
+
+    # the delivery waits for TI_1AU.OK, and takes it in any case
+    local = _local(config, volume)
+    data = volume / "inbound" / "TI_1AU.csv"
+    data.parent.mkdir(parents=True, exist_ok=True)
+    data.write_text("x")
+    missing, present = zip_ingest._acknowledgements(data, [local], None)
+    assert missing == ["TI_1AU.OK"] and present == []
+    (volume / "inbound" / "ti_1au.ok").write_text("")
+    missing, present = zip_ingest._acknowledgements(data, [local], None)
+    assert missing == [] and [p.name for p in present] == ["ti_1au.ok"]
+
+    with pytest.raises(ConfigValidationError, match="replace_extension"):
+        _table(tmp_path, _acked(TI_FILE, "    acknowledge: {wait: 1h, replace_extension: maybe}\n"))
 
 
 # ------------------------------------------------------------- a delivery stays whole, and is checked

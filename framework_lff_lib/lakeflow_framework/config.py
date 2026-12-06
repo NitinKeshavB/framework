@@ -206,6 +206,17 @@ class Acknowledge:
     wait: timedelta
     suffix: str = ACK_SUFFIX
     of: str = "delivery"
+    # False: the companion is the name plus the suffix (X.csv -> X.csv.OK). True: the suffix takes
+    # the place of the name's last extension (X.csv -> X.OK).
+    replace_extension: bool = False
+
+    def companion(self, name: str) -> str:
+        """The acknowledgement file name for a delivery, or control file, called ``name``."""
+
+        if self.replace_extension:
+            stem, dot, _ = name.rpartition(".")
+            name = stem if dot and stem else name
+        return f"{name}{self.suffix}"
 
     @property
     def wait_text(self) -> str:
@@ -1571,7 +1582,7 @@ def _parse_file_source(
 
 _ZIP_KEYS = frozenset({"glob", "members", "folder", "on_fail", "grain", "control", "acknowledge"})
 _INBOUND_KEYS = _ZIP_KEYS - {"members"}
-_ACK_KEYS = frozenset({"of", "suffix", "wait"})
+_ACK_KEYS = frozenset({"of", "replace_extension", "suffix", "wait"})
 _CONTROL_KEYS = frozenset(
     {
         "where",
@@ -1730,8 +1741,12 @@ def _acknowledge(
             "acknowledgement after it arrives, such as 30m, 2h, or 1d"
         )
         return None
+    replace_extension = value.get("replace_extension", False)
+    if not isinstance(replace_extension, bool):
+        errors.append(f"{label}: {key}.acknowledge.replace_extension must be true or false")
+        replace_extension = False
     seconds = int(wait.group(1)) * _ACK_UNITS[wait.group(2)]
-    return Acknowledge(timedelta(seconds=seconds), suffix, of)
+    return Acknowledge(timedelta(seconds=seconds), suffix, of, replace_extension)
 
 
 def _control(
@@ -1932,6 +1947,8 @@ def _zip_document(zipped: ZipSource) -> dict[str, Any]:
             ack["of"] = zipped.acknowledge.of
         if zipped.acknowledge.suffix != ACK_SUFFIX:
             ack["suffix"] = zipped.acknowledge.suffix
+        if zipped.acknowledge.replace_extension:
+            ack["replace_extension"] = True
         document["acknowledge"] = ack
     return document
 

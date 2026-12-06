@@ -617,17 +617,60 @@ def _pair_controls(
 # ------------------------------------------------------------------------------------ writing
 
 
-def _copy(source: Any, target: Any, skip: str | None) -> tuple[bytes, bytes]:
+def _header_cleaner(config: PipelineConfig) -> Callable[[bytes], bytes] | None:
+    """A function that trims the blanks around each column name of a csv or delimited header line,
+    or None for a file with no header line to clean.
+
+    A name padded with blanks (``CLAIM_YEAR_IND`` followed by spaces, as a fixed-width extract writes
+    its last column) cannot become a column of a Delta table, so the pipeline would stop on it. The
+    line is left exactly as it was when no name needs trimming. The file as the sender wrote it is
+    archived untouched; only the copy the pipeline reads has the trimmed header."""
+
+    if config.file_format not in ("csv", "delimited") or not config.header:
+        return None
+    delimiter = config.delimiter or ","
+
+    def clean(line: bytes) -> bytes:
+        bom = b"\xef\xbb\xbf" if line.startswith(b"\xef\xbb\xbf") else b""
+        body = line[len(bom) :].rstrip(b"\r\n")
+        ending = line[len(bom) + len(body) :]
+        try:
+            fields = _fields(config, body.decode("utf-8"), delimiter)
+        except (UnicodeDecodeError, ValueError):
+            return line
+        names = [field.strip() for field in fields]
+        if names == fields:
+            return line
+        cells = [
+            '"' + name.replace('"', '""') + '"' if delimiter in name or '"' in name else name
+            for name in names
+        ]
+        return bom + delimiter.join(cells).encode("utf-8") + ending
+
+    return clean
+
+
+def _copy(
+    source: Any,
+    target: Any,
+    skip: str | None,
+    clean_header: Callable[[bytes], bytes] | None = None,
+) -> tuple[bytes, bytes]:
     """Copy a member, leaving out its ``first`` or ``last`` line. Returns that line and the first
-    line written (the data's header)."""
+    line written (the data's header). ``clean_header`` rewrites the header line as it is written."""
+
+    def written(header: bytes) -> bytes:
+        return clean_header(header) if clean_header is not None else header
 
     if skip is None:
+        if clean_header is not None:
+            target.write(written(source.readline()))
         shutil.copyfileobj(source, target, _CHUNK)
         return b"", b""
     if skip == "first":
         line = source.readline()
         header = source.readline()
-        target.write(header)
+        target.write(written(header))
         shutil.copyfileobj(source, target, _CHUNK)
         return line, header
     held, blanks, header = b"", [], None
@@ -636,7 +679,7 @@ def _copy(source: Any, target: Any, skip: str | None) -> tuple[bytes, bytes]:
             blanks.append(line)
             continue
         if held:
-            target.write(held)
+            target.write(written(held) if held is header else held)
             target.writelines(blanks)
         blanks, held = [], line
         if header is None:
@@ -645,7 +688,11 @@ def _copy(source: Any, target: Any, skip: str | None) -> tuple[bytes, bytes]:
 
 
 def _stage_member(
-    archive: zipfile.ZipFile, info: zipfile.ZipInfo, target: Path, skip: str | None
+    archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    target: Path,
+    skip: str | None,
+    clean_header: Callable[[bytes], bytes] | None = None,
 ) -> tuple[Path, bytes, bytes]:
     """Copy one member to a hidden ``.part`` file. The caller renames it once the recon matches."""
 
@@ -653,7 +700,7 @@ def _stage_member(
     partial = target.with_name(f".{target.name}.part")
     try:
         with archive.open(info) as source, open(partial, "wb") as out:
-            line, header = _copy(source, out, skip)
+            line, header = _copy(source, out, skip, clean_header)
     except Exception:
         partial.unlink(missing_ok=True)
         raise
@@ -1051,7 +1098,7 @@ class _FileKind:
             partial = target.with_name(f".{target.name}.part")
             try:
                 with open(path, "rb") as source, open(partial, "wb") as out:
-                    line, header = _copy(source, out, control.line)
+                    line, header = _copy(source, out, control.line, _header_cleaner(config))
                 _inline(config, member, line, header)
                 _require_match(config, member, partial, totals_of)
                 _commit(partial, target)
@@ -1145,7 +1192,9 @@ def _extract_zip(
                 raise _Refused(f"corrupt or truncated zip: bad checksum for {bad}")
             for info, member in zip(infos, members, strict=True):
                 skip = control.line if control.where == "inline" else None
-                partial, line, header = _stage_member(archive, info, Path(member.path), skip)
+                partial, line, header = _stage_member(
+                    archive, info, Path(member.path), skip, _header_cleaner(config)
+                )
                 staged.append((partial, Path(member.path)))
                 if skip:
                     _inline(config, member, line, header)
@@ -1529,7 +1578,7 @@ def _ack_names(config: PipelineConfig, zip_path: Path) -> list[str]:
     if ack is None:
         return []
     try:
-        return [f"{n}{ack.suffix}" for n in _kind(config).acknowledged(config, zip_path)]
+        return [ack.companion(n) for n in _kind(config).acknowledged(config, zip_path)]
     except _Refused:
         return []
 
@@ -1547,7 +1596,7 @@ def _companions_beside(config: PipelineConfig, zip_path: Path) -> list[Path]:
             wanted += _control_names(config, zip_path)
         if config.zip.acknowledge is not None:
             wanted += [
-                f"{n}{config.zip.acknowledge.suffix}"
+                config.zip.acknowledge.companion(n)
                 for n in _kind(config).acknowledged(config, zip_path)
             ]
     except _Refused:
@@ -1697,7 +1746,7 @@ def _acknowledgements(
             names = _kind(config).acknowledged(config, path)
         except _Refused:
             return [], present
-        for wanted in (f"{n}{ack.suffix}" for n in names):
+        for wanted in (ack.companion(n) for n in names):
             if inbound.has(folder, wanted):
                 found = inbound.path(folder, wanted)
                 if found not in present:

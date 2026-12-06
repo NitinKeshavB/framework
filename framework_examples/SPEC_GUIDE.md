@@ -539,6 +539,7 @@ out and nothing waits. A backfill does not wait.
 | `wait` | **required** | `30m` `2h` `1d` (s, m, h, d) | How long after the delivery arrived (its upload time) the `.OK` may come |
 | `of` | optional, `delivery` | `delivery` `control` | What the companion is named after. `delivery`: the zip or the plain file. `control`: **each control file in the zip** (`X.ctl` -> `X.ctl.OK`), so every one must have its own; needs a zip with `control.where: file` |
 | `suffix` | optional, `.OK` | starts with `.`, at most 10 characters | Added to that name. Matched in any case (`.ok`, `.OK`) |
+| `replace_extension` | optional, `false` | `true` `false` | `false`: the suffix is added to the whole name (`X.csv` -> `X.csv.OK`). `true`: it takes the place of the last extension (`X.csv` -> `X.OK`). Leave it out for the usual form |
 
 Each run, for each delivery:
 
@@ -753,6 +754,7 @@ Checklist for a new kind or option:
 | `acknowledge.of must be one of delivery, control` | `of: data` or another value | `delivery` (the zip or file) or `control` (each control file) |
 | `acknowledge.of control needs a zip with zip.control.where file` | `of: control` on a plain `inbound` file, or a zip with no control file | use `delivery`, or give the zip a `control` of `where: file` |
 | `acknowledge.suffix is a file name ending` | no leading `.`, or longer than 10 | `.OK`, `.done` |
+| `acknowledge.replace_extension must be true or false` | a word or text instead of a boolean | `true` or `false` |
 | `acknowledge.wait is how long` | `wait` missing, `0`, or not like `2h` | `30m`, `2h`, `1d` |
 
 ## After the table is live: reload, rescue, failed files

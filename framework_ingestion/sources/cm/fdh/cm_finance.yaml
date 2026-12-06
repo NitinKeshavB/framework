@@ -29,7 +29,7 @@ source:                                                          # REQUIRED. The
   header: true                                                   # optional. true (default) | false. csv and delimited
   quote: double                                                  # optional. " | ' | none | double | single. Omit: the reader keeps its default
   escape: none                                                   # optional. One character, or none (a quote inside a field is written twice)
-  schema_evolution: add_new_columns                              # optional, rescue. rescue | add_new_columns | fail | none: what a column the table does not have does
+  schema_evolution: fail                              # optional, rescue. rescue | add_new_columns | fail | none: what a column the table does not have does
   control:                                                       # optional. Where the recon is. Left out: where none (the rows loaded are the recon)
     where: inline                                                # REQUIRED within control. file (a control file in the zip) | inline (a line of the file) | none
     line: last                                                   # REQUIRED if where is inline. first | last
