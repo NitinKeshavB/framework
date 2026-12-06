@@ -121,6 +121,8 @@ _CHUNK = 1 << 20
 _IN_LIST = 500
 # The hook writes a file's row as its update ends, which can be a little after the job task sees
 # the update finish.
+# How often unpack_zips looks again for an acknowledgement a delivery is waiting for.
+ACK_POLL_SECONDS = 60
 SETTLE_TRIES = 4
 SETTLE_SECONDS = 15
 # A bound on the load time for the recon sum: the tables are clustered on _ingest_timestamp.
@@ -1899,12 +1901,23 @@ def unpack_zips(
     *,
     run_id: str,
     now: datetime | None = None,
+    poll_seconds: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> list[Outcome]:
     """Extract every waiting zip for these tables and record each one. Raises ZipFailure when a zip
     failed and none was taken, so the pipeline does not run for nothing; otherwise the recon task
-    after the pipeline fails the job."""
+    after the pipeline fails the job.
 
-    now = now or datetime.now(UTC)
+    A delivery whose acknowledgement has not arrived is waited for inside this task: it is checked
+    again every ``poll_seconds`` until the acknowledgement arrives (the delivery is then taken like
+    any other) or its ``acknowledge.wait`` runs out (it then fails, and stays in place for the next
+    run). Other deliveries are taken first and do not wait for it. Polling is off when ``now`` is
+    given, unless ``poll_seconds`` is too, so a fixed clock cannot wait forever."""
+
+    if poll_seconds is None:
+        poll_seconds = ACK_POLL_SECONDS if now is None else 0
+    now = now or clock()
     zipped = [c for c in configs if c.zip is not None]
     inbound = scan_inbound(zipped)
     by_id = {c.pipeline_id: c for c in zipped}
@@ -1924,9 +1937,11 @@ def unpack_zips(
     columns_of = spark_columns(spark)
     totals_of = spark_totals(spark)
     outcomes: list[Outcome] = []
-    for path, tables in inbound.deliveries.items():
-        outcomes.extend(
-            unpack_zip(
+    pending = inbound.deliveries
+    while True:
+        waiting: list[Path] = []
+        for path, tables in pending.items():
+            result = unpack_zip(
                 path,
                 tables,
                 now,
@@ -1935,7 +1950,21 @@ def unpack_zips(
                 columns_of=columns_of,
                 totals_of=totals_of,
             )
-        )
+            if poll_seconds > 0 and result and all(o.message.startswith(WAITING) for o in result):
+                log.info("%s: %s", path.name, result[0].message)
+                waiting.append(path)
+                continue
+            outcomes.extend(result)
+        if not waiting:
+            break
+        sleep(poll_seconds)
+        now = clock()
+        # List again: the acknowledgement may be there now. Once a delivery's wait has run out,
+        # unpack_zip fails it (acknowledgement missing) instead of reporting it as waiting.
+        inbound = scan_inbound(zipped)
+        pending = {p: t for p, t in inbound.deliveries.items() if p in waiting}
+        if not pending:
+            break
     write_rows(
         spark,
         catalog,
@@ -1961,8 +1990,9 @@ def unpack_zips(
         ],
         now,
     )
-    # A delivery still inside its wait is recorded FAILED (it is not complete) but does not stop the
-    # job by itself: it may arrive on the next run.
+    # With polling off, a delivery still inside its wait is recorded FAILED (it is not complete) but
+    # does not stop the job by itself: it may arrive on the next run. With polling on, none is left
+    # here: a delivery is either taken or failed once its wait has run out.
     for o in outcomes:
         if o.message.startswith(WAITING):
             log.warning("%s %s: still waiting. %s", o.pipeline_id, o.zip_name, o.message)

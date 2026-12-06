@@ -1357,6 +1357,63 @@ def test_a_waiting_delivery_neither_fails_the_task_nor_counts_as_seen(tmp_path, 
     assert any(f"NOT LIKE '{zip_ingest.WAITING}%'" in sql for sql in spark.sql_seen)
 
 
+def test_the_unpack_task_polls_for_the_acknowledgement_and_then_takes_the_delivery(
+    tmp_path, volume
+):
+    spec = _acked(ABS_ZIP, "    acknowledge: {wait: 2h}\n")
+    config = _local(_table(tmp_path, spec), volume)
+    members = {"abs_01730.dat": ABS_DAT, "abs_01730.ctl": ABS_CTL}
+    _arrived(_zip(volume / "inbound", "abs_1.zip", members), timedelta(minutes=10))
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if len(slept) == 2:  # the acknowledgement lands during the second wait
+            (volume / "inbound" / "abs_1.zip.OK").write_text("")
+
+    outcomes = zip_ingest.unpack_zips(
+        _Spark(),
+        "framework_dev",
+        [config],
+        run_id="42",
+        poll_seconds=30,
+        now=NOW,
+        sleep=sleep,
+        clock=lambda: NOW,
+    )
+
+    assert slept == [30, 30]
+    assert [o.status for o in outcomes] == ["PROCESSED"]
+
+
+def test_the_unpack_task_fails_when_the_acknowledgement_has_not_come_by_the_end_of_the_wait(
+    tmp_path, volume
+):
+    spec = _acked(ABS_ZIP, "    acknowledge: {wait: 2h}\n")
+    config = _local(_table(tmp_path, spec), volume)
+    members = {"abs_01730.dat": ABS_DAT, "abs_01730.ctl": ABS_CTL}
+    path = _arrived(_zip(volume / "inbound", "abs_1.zip", members), timedelta(minutes=10))
+    clock_now = [NOW]
+
+    def sleep(seconds: float) -> None:
+        clock_now[0] += timedelta(seconds=seconds)
+
+    with pytest.raises(zip_ingest.ZipFailure) as failure:
+        zip_ingest.unpack_zips(
+            _Spark(),
+            "framework_dev",
+            [config],
+            run_id="42",
+            poll_seconds=1800,
+            now=NOW,
+            sleep=sleep,
+            clock=lambda: clock_now[0],
+        )
+
+    assert "did not arrive within 2h" in str(failure.value)
+    assert path.is_file() and not (volume / "_failed").exists()  # left for the next run
+
+
 def test_an_acknowledgement_file_is_never_a_delivery(tmp_path, volume):
     spec = _acked(TI_FILE.replace('"TI_*AU.csv"', '"TI_*"'), "    acknowledge: {wait: 2h}\n")
     config = _local(_table(tmp_path, spec), volume)

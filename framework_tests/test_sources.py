@@ -629,3 +629,59 @@ def test_spec_with_a_source_section_needs_its_source_yaml(tmp_path: Path) -> Non
     with pytest.raises(ConfigValidationError) as caught:
         validate_configs([path], catalog="framework_dev")
     assert "source.yaml is missing" in " ".join(caught.value.errors)
+
+
+def _polling_system(schedule: str, wait_minutes: int):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lakeflow_framework.config import Acknowledge
+
+    ack = Acknowledge(timedelta(minutes=wait_minutes), ".OK", "delivery")
+    config = SimpleNamespace(pipeline_id="cm_finance", zip=SimpleNamespace(acknowledge=ack))
+    table = SimpleNamespace(delivery="cm_daily", config=config)
+    return SimpleNamespace(
+        name="cm",
+        kind="sftp_files",
+        deliveries={"cm_daily": {"schedule": schedule}},
+        tables=[table],
+    )
+
+
+@pytest.mark.parametrize(
+    ("cron", "minutes"),
+    [
+        ("0 0 18 * * ?", 24 * 60),
+        ("0 0 0/2 * * ?", 120),
+        ("0 0/30 * * * ?", 30),
+        ("0 0,15 6,7 * * ?", 15),
+        ("0 */10 * * * ?", 10),
+        ("0 0 6-8 * * ?", 60),
+    ],
+)
+def test_the_shortest_gap_between_runs_is_read_from_a_quartz_cron(cron: str, minutes: int) -> None:
+    from datetime import timedelta
+
+    from lakeflow_framework.config import schedule_interval
+
+    assert schedule_interval(cron) == timedelta(minutes=minutes)
+
+
+@pytest.mark.parametrize("cron", ["", "0 0 L * * ?", "0 0 MON * * ?", "0 0 25 * * ?", "bad"])
+def test_a_cron_that_cannot_be_worked_out_has_no_interval(cron: str) -> None:
+    from lakeflow_framework.config import schedule_interval
+
+    assert schedule_interval(cron) is None
+
+
+def test_a_wait_that_fills_the_gap_between_runs_is_flagged_when_jobs_are_generated() -> None:
+    from lakeflow_framework.sources import schedule_warnings
+
+    # every 2h with a 2h wait: the next run would start while this one is still polling
+    (advice,) = schedule_warnings([_polling_system("0 0 0/2 * * ?", 120)])
+    assert "delivery cm_daily runs every 2h" in advice and "cm_finance waits up to 2h" in advice
+    assert "Set acknowledge.wait to 1h30m or less" in advice and "5m or 10m" in advice
+    # inside 75% of the gap, a daily run with a 2h wait, or no schedule: nothing to say
+    assert schedule_warnings([_polling_system("0 0 0/2 * * ?", 90)]) == []
+    assert schedule_warnings([_polling_system("0 0 18 * * ?", 120)]) == []
+    assert schedule_warnings([_polling_system("0 0 0/2 * * ?", 5)]) == []

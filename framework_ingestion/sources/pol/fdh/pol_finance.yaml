@@ -14,7 +14,7 @@
 # line 1 included, goes to _archive/<date>/ under its own name. The row count must equal the data rows and
 # the total the sum of AMOUNT (to 5 decimal places), or the file is refused before anything loads.
 # Change glob to the real file name.
-pipeline_id: abs_pol_finance                                     # REQUIRED. Starts with the source system name; unique; letters, digits, _
+pipeline_id: pol_finance                                     # REQUIRED. Starts with the source system name; unique; letters, digits, _
 domain: finance                                                  # REQUIRED. Inherited from source.yaml when omitted. Identifier
 data_domain: policy_transactions                                 # REQUIRED. Identifier
 description: POLISY finance transactions, one csv per run with its recon on the first line. # optional. What the table holds; becomes the table comment, max 1024 characters
@@ -47,7 +47,7 @@ source:                                                          # REQUIRED. The
     wait: 2h                                                     # REQUIRED. <n>s | <n>m | <n>h | <n>d, n > 0 (30m, 2h, 1d), counted from the file's arrival
 
 raw_to_bronze:                                                   # REQUIRED. bronze, columns, rules, on_fail, load_type, primary_keys ...
-  bronze: {schema: abs_bronze, table: pol_finance}               # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  bronze: {schema: pol_bronze, table: pol_finance}               # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
   load_type: append                                              # optional. append (default for files) | scd1 | scd2 | full_refresh
   columns:                                                       # optional list. Each: name REQUIRED; type (default string), description, classification, pii optional
     - {name: SOURCE_TABLE, type: string, description: "Source table the transaction came from, such as MTRN41."}       # name REQUIRED; type string | int | bigint | double | decimal(p,s) | date | timestamp ...; description, classification, pii optional
@@ -97,4 +97,4 @@ raw_to_bronze:                                                   # REQUIRED. bro
     - {name: policy_present, expression: "POLY_POLCY IS NOT NULL AND length(trim(POLY_POLCY)) > 0"}                    # name REQUIRED; expression REQUIRED: true for a good row, and null counts as a failure
   on_fail: quarantine                                            # optional, needs rules. quarantine (default) | drop | warn: the file loads and is WARNING | fail: the file is blocked
 
-quarantine: {schema: abs_quarantine}                             # optional {schema, table, description}. Left out: no quarantine unless rules exist
+quarantine: {schema: pol_quarantine}                             # optional {schema, table, description}. Left out: no quarantine unless rules exist

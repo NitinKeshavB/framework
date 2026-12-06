@@ -137,12 +137,17 @@ def main(argv: list[str] | None = None) -> int:
             from lakeflow_framework.sources import (
                 description_warnings,
                 load_sources,
+                schedule_warnings,
                 schema_warnings,
             )
 
             stale = generate_files(args.bundle, check=args.check)
             systems = load_sources(args.bundle)
-            for warning in (*description_warnings(systems), *schema_warnings(systems)):
+            for warning in (
+                *description_warnings(systems),
+                *schema_warnings(systems),
+                *schedule_warnings(systems),
+            ):
                 print(f"warning: {warning}", file=sys.stderr)
             if args.check and stale:
                 print("out of date: " + ", ".join(stale), file=sys.stderr)

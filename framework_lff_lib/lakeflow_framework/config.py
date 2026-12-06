@@ -949,6 +949,53 @@ def schedule_grain(schedule: Any) -> str:
     return "day"
 
 
+def _cron_values(text: str, low: int, high: int) -> set[int] | None:
+    """The numbers one Quartz cron field names (``*``, ``5``, ``1-4``, ``0/30``, ``*/10``, a
+    comma list of these). None for anything else, such as a name or ``L``."""
+
+    values: set[int] = set()
+    for part in text.split(","):
+        step, stepped = 1, "/" in part
+        if stepped:
+            part, step_text = part.split("/", 1)
+            if not step_text.isdigit() or int(step_text) < 1:
+                return None
+            step = int(step_text)
+        if part in {"*", "?"}:
+            start, end = low, high
+        elif _CRON_NUMBER.match(part):
+            start, end = int(part), (high if stepped else int(part))
+        elif "-" in part and all(_CRON_NUMBER.match(side) for side in part.split("-", 1)):
+            start, end = (int(side) for side in part.split("-", 1))
+        else:
+            return None
+        if start < low or end > high or start > end:
+            return None
+        values.update(range(start, end + 1, step))
+    return values
+
+
+def schedule_interval(schedule: Any) -> timedelta | None:
+    """The shortest time between two runs of a Quartz cron, or None when it cannot be worked out
+    (a name or ``L`` in the seconds, minutes, or hours field, or no cron at all).
+
+    It is the shortest gap between two times of one day, counting the gap across midnight, so a
+    cron limited to some days of the week or month is no shorter than this says."""
+
+    fields = str(schedule or "").split()
+    if len(fields) < 6:
+        return None
+    seconds = _cron_values(fields[0], 0, 59)
+    minutes = _cron_values(fields[1], 0, 59)
+    hours = _cron_values(fields[2], 0, 23)
+    if not seconds or not minutes or not hours:
+        return None
+    times = sorted(h * 3600 + m * 60 + s for h in hours for m in minutes for s in seconds)
+    gaps = [after - before for before, after in zip(times, times[1:], strict=False)]
+    gaps.append(86400 - times[-1] + times[0])
+    return timedelta(seconds=min(gaps))
+
+
 def email_notifications(configs: list[PipelineConfig]) -> dict[str, list[str]]:
     """Addresses a Databricks job should mail. One domain can hold many projects."""
 

@@ -8,9 +8,9 @@
 # The footer is read and left out of the copy the pipeline loads. The file exactly as the sender wrote it,
 # footer included, goes to _archive/<date>/ under its own name. The row count in the footer must equal the
 # data rows, or the file is refused before anything loads. Change glob to the real file name.
-pipeline_id: abs_cm_finance                                      # REQUIRED. Starts with the source system name; unique; letters, digits, _
+pipeline_id: cm_finance                                      # REQUIRED. Starts with the source system name; unique; letters, digits, _
 domain: finance                                                  # REQUIRED. Inherited from source.yaml when omitted. Identifier
-data_domain: club_marine                                         # REQUIRED. Identifier
+data_domain: taxation                                         # REQUIRED. Identifier
 description: Club Marine finance extract, one csv with a .OK and a footer line holding its row count and business date. # optional. What the table holds; becomes the table comment, max 1024 characters
 team: finance_squad                                              # REQUIRED. Inherited from the folder or source.yaml when omitted. Identifier
 technical_owner: nitinkeshav.bolla@allianz.com                   # REQUIRED. Inherited from the source owner when omitted. Email
@@ -23,13 +23,13 @@ data:                                                            # REQUIRED. cla
 source:                                                          # REQUIRED. The files: where they are, their format, and how they arrive
   volume: cm_extract                                             # REQUIRED here (source.yaml names only the schema). A volume of the raw schema; create it first
   raw_path: club_marine/                                         # optional for a regular file (any folder name; left out: the volume itself). REQUIRED with acknowledge or zip
-  glob: "CLUB_MARINE_*.csv"                                      # optional for a regular file, REQUIRED with acknowledge or zip. File-name pattern (* and ?, any case): the data file, or the zip
+  glob: "TI_*.csv"                                      # optional for a regular file, REQUIRED with acknowledge or zip. File-name pattern (* and ?, any case): the data file, or the zip
   format: csv                                                    # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   delimiter: ","                                                 # REQUIRED for csv and delimited. At most 3 characters, no '
   header: true                                                   # optional. true (default) | false. csv and delimited
   quote: double                                                  # optional. " | ' | none | double | single. Omit: the reader keeps its default
   escape: none                                                   # optional. One character, or none (a quote inside a field is written twice)
-  schema_evolution: rescue                                       # optional, rescue. rescue | add_new_columns | fail | none: what a column the table does not have does
+  schema_evolution: add_new_columns                              # optional, rescue. rescue | add_new_columns | fail | none: what a column the table does not have does
   control:                                                       # optional. Where the recon is. Left out: where none (the rows loaded are the recon)
     where: inline                                                # REQUIRED within control. file (a control file in the zip) | inline (a line of the file) | none
     line: last                                                   # REQUIRED if where is inline. first | last
@@ -42,7 +42,7 @@ source:                                                          # REQUIRED. The
     wait: 2h                                                     # REQUIRED. <n>s | <n>m | <n>h | <n>d, n > 0 (30m, 2h, 1d), counted from the file's arrival
 
 raw_to_bronze:                                                   # REQUIRED. bronze, columns, rules, on_fail, load_type, primary_keys ...
-  bronze: {schema: abs_bronze, table: cm_finance}                # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
+  bronze: {schema: cm_bronze, table: cm_finance}                # optional {schema, table, cluster_by}. Defaults: <source>_bronze, the pipeline_id, no cluster_by (max 4)
   load_type: append                                              # optional. append (default for files) | scd1 | scd2 | full_refresh
   columns:                                                       # optional list. Each: name REQUIRED; type (default string), description, classification, pii optional
     - {name: TISTATE, type: string, description: "State name, padded to 25."}                                          # name REQUIRED; type string | int | bigint | double | decimal(p,s) | date | timestamp ...; description, classification, pii optional
@@ -72,6 +72,6 @@ raw_to_bronze:                                                   # REQUIRED. bro
     - {name: TIPR123_75, type: string, description: "Total of premium components 1 to 3."}
   rules:                                                         # optional list. Each: name REQUIRED; expression REQUIRED (true for a good row); on_fail optional
     - {name: policy_present, expression: "TIPOLN IS NOT NULL AND length(trim(TIPOLN)) > 0"}                            # name REQUIRED; expression REQUIRED: true for a good row, and null counts as a failure
-  on_fail: quarantine                                            # optional, needs rules. quarantine (default) | drop | warn: the file loads and is WARNING | fail: the file is blocked
+  on_fail: fail                                            # optional, needs rules. quarantine (default) | drop | warn: the file loads and is WARNING | fail: the file is blocked
 
-quarantine: {schema: abs_quarantine}                             # optional {schema, table, description}. Left out: no quarantine unless rules exist
+quarantine: {schema: cm_quarantine}                             # optional {schema, table, description}. Left out: no quarantine unless rules exist

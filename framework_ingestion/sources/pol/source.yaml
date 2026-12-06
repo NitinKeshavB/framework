@@ -1,0 +1,11 @@
+source_system: pol
+domain: finance
+owner: sonia.rajeev@allianz.com.au
+kind: sftp_files
+
+raw_volume:
+  schema: pol_raw      # files land in volumes of this schema
+
+deliveries:
+  pol_daily:
+    schedule: "0 0 18 * * ?"   # Quartz cron, UTC

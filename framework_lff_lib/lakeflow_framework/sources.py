@@ -17,6 +17,7 @@ from lakeflow_framework.config import (
     ConfigValidationError,
     PipelineConfig,
     read_mapping,
+    schedule_interval,
     validate_configs,
 )
 
@@ -100,6 +101,53 @@ def description_warnings(systems: list[SourceSystem]) -> list[str]:
             bare = [column.name for column in config.columns if not column.description]
             if bare:
                 warnings.append(f"{where}: no description for column(s) {', '.join(bare)}")
+    return warnings
+
+
+# The share of the time between two runs that polling for an acknowledgement may use. The rest is
+# for the pipeline and reconcile tasks that follow, so the run is over before the next one starts.
+POLL_SHARE = 0.75
+
+
+def _minutes_text(seconds: float) -> str:
+    minutes = max(int(seconds // 60), 1)
+    hours, rest = divmod(minutes, 60)
+    if not hours:
+        return f"{minutes}m"
+    return f"{hours}h" if not rest else f"{hours}h{rest}m"
+
+
+def schedule_warnings(systems: list[SourceSystem]) -> list[str]:
+    """A delivery whose acknowledgement wait is too long for its schedule.
+
+    The unpack task polls for a missing acknowledgement for the whole ``acknowledge.wait``. When
+    that is close to the time between two scheduled runs, the next run starts while this one is
+    still polling. Never stops a deploy; it says what to set instead."""
+
+    warnings: list[str] = []
+    for system in systems:
+        if system.kind not in FILE_KINDS:
+            continue
+        for delivery, detail in sorted(system.deliveries.items()):
+            interval = schedule_interval(detail.get("schedule"))
+            if interval is None:
+                continue
+            limit = interval.total_seconds() * POLL_SHARE
+            for table in system.tables:
+                zipped = table.config.zip
+                if table.delivery != delivery or zipped is None or zipped.acknowledge is None:
+                    continue
+                if zipped.acknowledge.wait.total_seconds() <= limit:
+                    continue
+                warnings.append(
+                    f"sources/{system.name}: delivery {delivery} runs every "
+                    f"{_minutes_text(interval.total_seconds())}, but {table.config.pipeline_id} "
+                    f"waits up to {zipped.acknowledge.wait_text} for its acknowledgement file. "
+                    "The job polls for that whole time, so the next run would start while this "
+                    f"one is still polling. Set acknowledge.wait to {_minutes_text(limit)} or "
+                    "less (a short wait of 5m or 10m is usual), or schedule the delivery less "
+                    "often. A file whose acknowledgement comes later is taken by the next run."
+                )
     return warnings
 
 

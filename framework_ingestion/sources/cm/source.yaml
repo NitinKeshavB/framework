@@ -1,0 +1,11 @@
+source_system: cm
+domain: finance
+owner: sonia.rajeev@allianz.com.au
+kind: sftp_files
+
+raw_volume:
+  schema: cm_raw      # files land in volumes of this schema
+
+deliveries:
+  cm_daily:
+    schedule: "0 0 18 * * ?"   # Quartz cron, UTC
