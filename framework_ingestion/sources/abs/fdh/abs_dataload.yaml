@@ -26,7 +26,7 @@
 # RECCOUNT must equal the data rows and RECSUM the sum of TWBTRG. A .dat without TWBTRG fails the
 # whole zip before anything is written.
 spec_version: 1
-pipeline_id: abs_zip_demo_tax             # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
+pipeline_id: abs_dataload            # REQUIRED. Starts with the source system name (ackdemo_); unique; letters, digits, _
 domain: finance                             # REQUIRED. Inherited from source.yaml when omitted. Identifier
 data_domain: gl_accounting                   # REQUIRED. Identifier
 description: BPC general ledger extract delivered as a zip with a .ctl per data file, all columns as text.
@@ -35,7 +35,7 @@ technical_owner: nitinkeshav.bolla@allianz.com      # REQUIRED. Inherited from t
 layer: bronze                               # optional. bronze (the only layer)
 # job_name and requested_by are left out: the job is abs_zip_tax_evening (<source>_<delivery>) and
 # requested_by is the folder this spec is in (fdh). Setting either to anything else is refused.
-delivery: zip_tax_evening                       # REQUIRED when source.yaml has more than one delivery. A name under deliveries
+delivery: abs_zip_workload                       # REQUIRED when source.yaml has more than one delivery. A name under deliveries
 data:                                       # REQUIRED. classification is required; pii is optional
   classification: internal                  # REQUIRED. internal | confidential | highly_confidential
 
@@ -53,7 +53,7 @@ source:                                     # REQUIRED. The files: format and it
   format: delimited                         # REQUIRED. csv | delimited | text | fixed_width | json | parquet | avro | excel
   delimiter: "|"                            # REQUIRED for csv and delimited. At most 3 characters, no quote
   header: true                              # optional. true (default) | false
-  schema_evolution: fail
+  schema_evolution: rescue         # rescue|add_new_columns|fail|none. Optional, default rescue. Only with no declared columns
 
   # optional, not set here:
   #   volume: a volume of the raw schema
@@ -81,7 +81,7 @@ source:                                     # REQUIRED. The files: format and it
       #   next_run: proceed | hold (default proceed)
     acknowledge:                            # optional. Leave out and nothing waits
       of: control                           # optional. delivery (default: <zip name>.OK) | control (<control file name>.OK, such as X.ctl.ok)
-      wait: 1m                             # REQUIRED. From the zip's arrival: <n>s|m|h|d (30m, 2h, 1d). Short, for testing
+      wait: 5m                            # REQUIRED. From the zip's arrival: <n>s|m|h|d (30m, 2h, 1d). Short, for testing
       # optional, not set here:
       #   suffix: the companion file's ending (default .OK), matched in any case
     # optional, not set here:
@@ -90,7 +90,7 @@ source:                                     # REQUIRED. The files: format and it
 raw_to_bronze:                              # REQUIRED section: bronze, columns, rules, on_fail, load_type, primary_keys...
   bronze:
     schema: abs_bronze               # default is <source>_bronze
-    table: gl_tax_zip               # default is the pipeline_id. Not gl_tax: abs_tax already writes it
+    table: abs_gl_dataload              # default is the pipeline_id. Not gl_tax: abs_tax already writes it
   # How rows are taken: append (append) | scd1 (upsert on primary_keys) | scd2 (keep history)
   # | full_refresh (database tables). Omitted: append for files.
   load_type: append

@@ -16,6 +16,7 @@ Raw schema: `abs_raw`. Files land in a volume here as delivered, and bronze read
 
 | Delivery | When |
 | --- | --- |
+| abs_zip_workload | cron `0 0 18 * * ?` |
 | cm_daily | cron `0 0 18 * * ?` |
 | daily | cron `0 0 2 * * ?` |
 | evening | cron `0 0 18 * * ?` |
@@ -26,12 +27,13 @@ Raw schema: `abs_raw`. Files land in a volume here as delivered, and bronze read
 | Table | Delivery | Requested by | Reads | Load | Bronze | Technical owner |
 | --- | --- | --- | --- | --- | --- | --- |
 | abs_accounting | evening | fdh | volume abs_raw.finance_source_extract/ (csv) | volume_files | abs_bronze.accounting_abs | nitinkeshav.bolla@allianz.com.au |
+| abs_dataload | abs_zip_workload | fdh | volume abs_raw.abs_zip_extract/unpacked (delimited) | volume_files | abs_bronze.abs_gl_dataload | nitinkeshav.bolla@allianz.com |
 | abs_gl | daily | fdh | volume abs_raw.gl_source_extract/ (csv) | volume_files | abs_bronze.gl_abs | nitinkeshav.bolla@allianz.com.au |
 | abs_tax | tax_evening | fdh | volume abs_raw.tax_source_extract/ (csv) | volume_files | abs_bronze.gl_tax | nitinkeshav.bolla@allianz.com.au |
-| abs_zip_demo_tax | zip_tax_evening | fdh | volume abs_raw.abs_zip_extract/unpacked (delimited) | volume_files | abs_bronze.gl_tax_zip | nitinkeshav.bolla@allianz.com |
 
 ```mermaid
 flowchart LR
+  abs_abs_zip_workload{{abs_zip_workload}}
   abs_cm_daily{{cm_daily}}
   abs_daily{{daily}}
   abs_evening{{evening}}
@@ -40,12 +42,12 @@ flowchart LR
   abs_zip_tax_evening{{zip_tax_evening}}
   abs_evening -->|fdh| abs_accounting[abs_accounting]
   abs_accounting --> abs_bronze_accounting_abs[abs_bronze.accounting_abs]
+  abs_abs_zip_workload -->|fdh| abs_dataload[abs_dataload]
+  abs_dataload --> abs_bronze_abs_gl_dataload[abs_bronze.abs_gl_dataload]
   abs_daily -->|fdh| abs_gl[abs_gl]
   abs_gl --> abs_bronze_gl_abs[abs_bronze.gl_abs]
   abs_tax_evening -->|fdh| abs_tax[abs_tax]
   abs_tax --> abs_bronze_gl_tax[abs_bronze.gl_tax]
-  abs_zip_tax_evening -->|fdh| abs_zip_demo_tax[abs_zip_demo_tax]
-  abs_zip_demo_tax --> abs_bronze_gl_tax_zip[abs_bronze.gl_tax_zip]
 ```
 
 ## finance / cm
